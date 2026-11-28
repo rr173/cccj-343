@@ -1,0 +1,205 @@
+"""模拟器 HTTP 接口。
+
+命令类接口统一为 POST /commands：请求体带 command_id（幂等键）、type、params。
+故障注入（config）决定同步响应行为：
+
+* normal：正常执行，回 200 + 命令台账记录（SUCCESS/FAILED）
+* delay ：延迟 command_delay_seconds 后再走 normal
+* fail  ：明确失败，命令落 FAILED 台账，HTTP 422
+* drop  ：响应丢失——命令落 PENDING 台账后直接回 HTTP 504；
+          auto_resolve_after>0 时由后台 worker 延迟真正执行。
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from .service import SimError, SimService
+from .store import DEFAULT_CONFIG, Store
+
+
+class CommandIn(BaseModel):
+    command_id: str
+    type: str
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class ConfigIn(BaseModel):
+    callback_url: str | None = None
+    command_faults: dict[str, str] | None = None
+    command_delay_seconds: float | None = None
+    auto_resolve_after: float | None = None
+    event_faults: dict[str, str] | None = None
+    event_delay_seconds: float | None = None
+
+    def patch_dict(self) -> dict[str, Any]:
+        # exclude_unset：只包含调用方显式给出的字段，
+        # 这样显式传 {} 才能真正清空故障 dict，而不是被当成默认值忽略。
+        return self.model_dump(exclude_unset=True)
+
+
+class HangupIn(BaseModel):
+    leg_id: str
+
+
+class ReplayIn(BaseModel):
+    event_id: str
+
+
+def create_app(db_path: str | None = None, event_transport: Any = None) -> FastAPI:
+    db_path = db_path or os.environ.get(
+        "SIMULATOR_DB", "/tmp/warm-transfer/simulator.db"
+    )
+    os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
+
+    app = FastAPI(title="本地电话模拟器", version="1.0.0")
+    app.state.store = Store(db_path)
+    app.state.service = SimService(app.state.store, event_transport)
+
+    @app.on_event("startup")
+    async def _startup() -> None:
+        await app.state.store.connect()
+        app.state.service.start_workers()
+
+    @app.on_event("shutdown")
+    async def _shutdown() -> None:
+        await app.state.service.stop_workers()
+        await app.state.store.close()
+
+    svc: SimService = app.state.service
+
+    # ---------------- 命令 ----------------
+    @app.post("/commands")
+    async def submit_command(cmd: CommandIn):
+        cfg = await app.state.store.get_config()
+        faults = cfg.get("command_faults") or {}
+        fault = faults.get(cmd.type, "normal")
+        if fault == "delay":
+            await asyncio.sleep(cfg.get("command_delay_seconds", 1.0))
+            fault = "normal"
+
+        if fault == "drop":
+            auto = float(cfg.get("auto_resolve_after") or 0.0)
+            import time as _t
+
+            await svc.schedule_dropped_command(
+                cmd.command_id, cmd.type, cmd.params,
+                _t.time() + auto if auto > 0 else 0.0,
+            )
+            raise HTTPException(
+                status_code=504,
+                detail={
+                    "message": "响应丢失：命令已被模拟器接收（PENDING），"
+                               "请凭 command_id 查询原结果",
+                    "command_id": cmd.command_id,
+                    "query": f"/commands/{cmd.command_id}",
+                },
+            )
+
+        record, already = await svc.execute_command(
+            cmd.command_id, cmd.type, cmd.params
+        )
+        if record["status"] == "FAILED":
+            raise HTTPException(status_code=422, detail={
+                "message": record["error"],
+                "command_id": cmd.command_id,
+                "replayed": already,
+            })
+        return {"replayed": already, "command": _decode_command(record)}
+
+    @app.get("/commands/{command_id}")
+    async def query_command(command_id: str):
+        record = await svc.get_command(command_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail={
+                "message": "命令号不存在：请求可能从未到达模拟器",
+                "command_id": command_id,
+            })
+        return _decode_command(record)
+
+    @app.get("/commands")
+    async def list_commands():
+        return [_decode_command(r) for r in await svc.list_commands()]
+
+    # ---------------- 状态 ----------------
+    @app.get("/snapshot")
+    async def get_snapshot():
+        return await svc.snapshot()
+
+    # ---------------- 故障注入配置 ----------------
+    @app.get("/config")
+    async def get_config():
+        return await app.state.store.get_config()
+
+    @app.put("/config")
+    async def put_config(cfg: ConfigIn):
+        current = await app.state.store.get_config()
+        current.update(cfg.patch_dict())
+        return await app.state.store.set_config(current)
+
+    # ---------------- 模拟真实电话事件（非命令） ----------------
+    @app.post("/sim/hangup")
+    async def sim_hangup(body: HangupIn):
+        """模拟腿在真实电话侧挂机/掉线（来电人挂机、线路中断等）。"""
+        try:
+            leg = await svc.disconnect_leg(body.leg_id)
+        except SimError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        return {"leg": leg}
+
+    @app.get("/events")
+    async def list_events():
+        out = []
+        for e in await svc.list_events():
+            out.append({**e, "data": _safe_json(e["data"])})
+        return out
+
+    @app.post("/events/replay")
+    async def replay_event(body: ReplayIn):
+        try:
+            evt = await svc.replay_event(body.event_id)
+        except SimError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        return {**evt, "data": _safe_json(evt["data"])}
+
+    @app.post("/test/reset")
+    async def test_reset():
+        """清空模拟器全部数据（仅测试/演示使用）。"""
+        await app.state.store.reset()
+        return {"reset": True, "config": DEFAULT_CONFIG}
+
+    return app
+
+
+def _decode_command(record: dict[str, Any]) -> dict[str, Any]:
+    import json
+
+    return {
+        "command_id": record["command_id"],
+        "type": record["command_type"],
+        "params": json.loads(record["params"]),
+        "status": record["status"],
+        "result": _safe_json(record["result"]),
+        "error": record["error"],
+        "run_after": record["run_after"],
+        "created_at": record["created_at"],
+        "updated_at": record["updated_at"],
+    }
+
+
+def _safe_json(value: str | None):
+    import json
+
+    if value is None:
+        return None
+    with contextlib.suppress(json.JSONDecodeError):
+        return json.loads(value)
+    return value
+
+
+app = create_app()

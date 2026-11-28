@@ -1,0 +1,72 @@
+"""控制器访问模拟器的客户端。
+
+传输层可替换：测试中用进程内 ASGI 直连，生产中走真实 HTTP。
+所有 dispatch 都把「传输失败/超时」与「模拟器明确失败」区分开：
+前者返回 status=UNKNOWN，交给命令台账对账，绝不臆测结果。
+"""
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+
+class SimClient:
+    def __init__(self, transport: httpx.AsyncBaseTransport, base_url: str = "http://sim"):
+        # transport 为 None 时使用真实网络传输
+        self._client = httpx.AsyncClient(
+            base_url=base_url, transport=transport, timeout=8.0
+        )
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def dispatch(
+        self, command_id: str, command_type: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """发送命令，返回统一结构：
+
+        {"outcome": "success"|"failed"|"unknown", "record": {...}|None,
+         "http_status": int, "detail": str}
+        """
+        try:
+            resp = await self._client.post(
+                "/commands",
+                json={"command_id": command_id, "type": command_type, "params": params},
+            )
+        except httpx.HTTPError as exc:
+            # 连接错误/超时：命令可能已生效，结果未知
+            return {"outcome": "unknown", "record": None,
+                    "http_status": 0, "detail": f"transport: {exc!r}"}
+
+        if resp.status_code == 200:
+            body = resp.json()
+            rec = body["command"]
+            return {"outcome": "success", "record": rec,
+                    "http_status": 200, "detail": ""}
+        if resp.status_code == 422:
+            detail = resp.json().get("detail", {})
+            return {"outcome": "failed", "record": None,
+                    "http_status": 422, "detail": str(detail.get("message", detail))}
+        if resp.status_code == 504:
+            # 模拟器明确告知：命令已接收但响应丢失，台账里是 PENDING
+            return {"outcome": "unknown", "record": None,
+                    "http_status": 504, "detail": "simulator response dropped"}
+        return {"outcome": "unknown", "record": None,
+                "http_status": resp.status_code, "detail": resp.text[:300]}
+
+    async def query_command(self, command_id: str) -> dict[str, Any] | None:
+        try:
+            resp = await self._client.get(f"/commands/{command_id}")
+        except httpx.HTTPError:
+            return None
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            return None
+        return resp.json()
+
+    async def snapshot(self) -> dict[str, Any]:
+        resp = await self._client.get("/snapshot")
+        resp.raise_for_status()
+        return resp.json()
