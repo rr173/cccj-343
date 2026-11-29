@@ -1,11 +1,11 @@
-# 暖转接通话控制后端 + 本地电话模拟器
+# 暖转接通话控制后端 + 本地电话模拟器（含排队回呼）
 
 两个**相互独立、各自持久化**的进程，通过 HTTP 交互，**不接任何真实电话网**：
 
 | 组件 | 职责 | 存储 | 默认端口 |
 |------|------|------|----------|
-| 电话模拟器 `simulator/` | 腿（leg）/桥接（bridge）原语、命令台账、事件回报、**媒体片段接收与当时音路判定**，可注入延迟/丢响应/重复/明确失败 | 独立 SQLite | 8100 |
-| 通话控制后端 `controller/` | 来电受理、暖转接状态机、命令台账、快照对账、顾问占用、**录制授权轮次与质检回放** | 独立 SQLite | 8000 |
+| 电话模拟器 `simulator/` | 腿（leg）/桥接（bridge）原语、命令台账、事件回报、**媒体片段接收与当时音路判定**，可注入延迟/丢响应/重复/明确失败，模拟真实响铃/接听/拒接/掉线 | 独立 SQLite | 8100 |
+| 通话控制后端 `controller/` | 来电受理、暖转接状态机、**排队回呼状态机**、命令台账、快照对账、顾问占用、**录制授权轮次与质检回放** | 独立 SQLite | 8000 |
 
 ## 1. 设计原则
 
@@ -50,7 +50,96 @@
   原顾问随后才被释放、可接其他来电。
 - 来电人挂机 → 终止接待、断开所有腿、拆所有桥、释放顾问；已发未决命令继续核清收尾。
 
-## 3. 启动
+## 3. 排队回呼
+
+咨询台忙不过来时，来电人留下号码挂断，系统在有合适顾问空闲后自动回呼。
+回呼与直接受理、暖转接**共用同一组顾问席位、同一把全局锁、同一张命令台账**。
+
+### 3.1 申请与幂等
+
+`POST /callbacks`，body：`{caller_phone, consultant_pool}`（顾问编号集合，
+非空，服务端去重并按升序规范化）。
+
+- **同号同内容重试返回同一申请**（`replayed=true`）；同号码但顾问集合等
+  内容不一致一律 **409 拒绝**。
+- 申请号即**预分配的接待编号**：真正接通时用它建立接待，模拟器腿/桥 id 都
+  以该编号命名，因此接通后的接待天然可走全部既有接待操作。
+- **排队本身不占席**：QUEUED 期间没有任何电话资源；只有开始拨号前才占席。
+
+### 3.2 派发规则（后台对账循环自动执行，无须前端重复提交）
+
+- 按受理排位（`position_seq`，受理越早越靠前）扫描，选择**最早受理且顾问
+  集合中至少一人空闲**的申请；暂时没有合适顾问的申请**保留原排位**，不重排、
+  不阻塞更靠后但可派发的申请。
+- 一份申请有多位合适顾问时，**按顾问编号升序**选取。
+- 顾问释放（挂机、转接交接、回呼未接通归还）发生在对账循环里，下一轮即自动
+  派发；模拟器事件也会触发一次即时对账。
+
+### 3.3 回呼状态机与"最多拨号一次"
+
+```
+QUEUED ──派发占席──▶ DIALING（顾问腿系统自动摘机；来电腿真实响铃）
+                       ├─ 明确拒接 / 来电掉线 / 拨号失败 / 响铃超时 ─▶ CLOSED（未接通）
+                       ├─ 撤销 ──▶ CANCELING ─▶ CANCELLED
+                       └─ 两腿 ACTIVE ─▶ CONNECTING（建接待桥）
+                                            ├─ 桥经快照确认建立 ─▶ CONNECTED（接待诞生，发接待号）
+                                            ├─ 掉线/拒接/超时 ─▶ CLOSED
+                                            └─ 撤销 ─▶ CANCELING ─▶ CANCELLED/CONNECTED
+```
+
+- 所有电话命令先落台账再发送，命令号由 `(申请号, 语义标签, 命令类型, 参数)`
+  确定性派生。**响应丢失、回报重复、服务重启都复用同一命令号**，模拟器侧
+  天然幂等——因此**每份申请最多拨一次号**，重试/重启不是新一次尝试。
+- **响铃超时**按可配置时限判定（`PUT /callbacks-config/ring-timeout`，
+  也可用环境变量 `CALLBACK_RING_TIMEOUT` 设默认值）。派发时把**绝对截止
+  时刻**一次写定，重启和重送都不延长。
+- 模拟器产生真实的响铃（`RINGING`）、接听（`POST /sim/answer`）、拒接
+  （`POST /sim/reject`，事件 `leg.rejected`）与掉线（`POST /sim/hangup`，
+  事件 `leg.disconnected`）。**只有模拟器确认来电腿与顾问腿都 ACTIVE 且
+  同处一座两人接待桥（接待音路成立），才创建接待并返回接待编号。**
+- 拒接与掉线都会让来电腿变 `DISCONNECTED`：控制器先看本地事件信号，再回查
+  模拟器持久事件台账（webhook 可能延迟/被丢弃），区分"明确拒接"与
+  "物理掉线"，给出 `rejected` / `caller_disconnected` 等明确未接通原因。
+
+### 3.4 撤销与竞争
+
+`POST /callbacks/{id}/cancel`：
+
+- 排队中：当场 `CANCELLED`（200），无电话资源需清理。
+- 拨号/建桥中：与电话动作相遇允许返回 **202 处理中**（`CANCELING`），由收敛
+  按真实电话结果确认——音路已实际成立则尊重事实落 `CONNECTED`，否则落
+  `CANCELLED`。
+- **取消成功后，原拨号或接听即使迟到也不能建立接待**（终态优先，迟到结果只
+  核清台账）。
+- 若接待已建立，撤销返回该**接待编号**（状态 `CONNECTED`），调用方走正常
+  挂机流程 `POST /receptions/{id}/hangup`。
+
+### 3.5 资源清理、席位归属与重启核清
+
+- 未接通（拒接/超时/掉线/拨号失败/取消）最终都会断开腿、拆桥、**归还顾问**；
+  已发未决命令留在台账里继续核清，但申请终态照落。
+- 归还席位前核对 `consultants.reception_id` 仍挂在本申请上才释放——
+  **旧尝试的迟到结果不能释放顾问后来占用的席位**。
+- 两个服务分别重启后，控制器凭 SQLite 里的申请/席位/截止时刻/台账，结合
+  模拟器持久的腿/桥/命令/事件，继续核清在途回呼；截止时刻不因重启改变。
+
+### 3.6 回呼相关接口
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/callbacks` | 登记回呼申请（同号同内容幂等，冲突 409） |
+| GET | `/callbacks?group=queued\|dialing\|connected\|not_connected\|canceling` | 分组查看排队/回呼中/已接通/未接通（含原因） |
+| GET | `/callbacks/{id}` | 查看单份申请状态与未接通原因 `end_reason` |
+| POST | `/callbacks/{id}/cancel` | 撤销未接通申请（竞争时 202，已接通返接待号） |
+| GET/PUT | `/callbacks-config/ring-timeout` | 读取/配置响铃超时时限（秒） |
+
+申请视图字段：`state`、`group`、`caller_phone`、`consultant_pool`、
+`position_seq`、`consultant_id`（选中并占席的顾问）、`reception_id`
+（仅 CONNECTED）、`ring_deadline`、`end_reason`（`rejected` /
+`ring_timeout` / `caller_disconnected` / `dial_failed` / `cancelled`）、
+`replayed`。
+
+## 4. 启动
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -r requirements.txt
@@ -63,7 +152,7 @@ scripts/run_controller.sh    # 终端 B：控制器，:8000
 HTTP Basic 凭证由 `QA_BASIC_USER` / `QA_BASIC_PASSWORD` 配置（默认
 `qa` / `qa-password`，仅用于本地演示）。
 
-## 4. 控制器 HTTP 接口
+## 5. 控制器 HTTP 接口
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
@@ -76,10 +165,15 @@ HTTP Basic 凭证由 `QA_BASIC_USER` / `QA_BASIC_PASSWORD` 配置（默认
 | POST | `/receptions/{id}/transfers/reject` | 接任拒绝（仅 DIALING） |
 | POST | `/receptions/{id}/transfers/cancel` | 原顾问取消（DIALING/CONSULT） |
 | POST | `/receptions/{id}/transfers/complete` | 正式交接（仅 CONSULT） |
+| POST | `/callbacks` | 登记排队回呼（同号同内容幂等，冲突 409，详见 §3） |
+| GET | `/callbacks` | 回呼申请列表，可按 `?group=` 分组过滤 |
+| GET | `/callbacks/{id}` | 查看单份回呼申请（含未接通原因） |
+| POST | `/callbacks/{id}/cancel` | 撤销未接通申请（竞争 202；已接通返接待号） |
+| GET/PUT | `/callbacks-config/ring-timeout` | 读取/配置响铃超时时限（秒） |
 | POST | `/receptions/{id}/recording/consent` | 来电人授权录制（重复提交只返回原授权编号） |
 | POST | `/receptions/{id}/recording/withdraw` | 按授权编号撤回（body `{consent_id}`，结束后仍可撤回） |
 | GET | `/receptions/{id}/recording/consents` | 查看该接待的授权轮次 |
-| GET | `/receptions/{id}/qa/replay` | **质检回放**（HTTP Basic 凭证，见 §5.1） |
+| GET | `/receptions/{id}/qa/replay` | **质检回放**（HTTP Basic 凭证，见 §6.1） |
 | GET | `/status` | 顾问 + 接待总览 |
 | GET | `/consultants` | 顾问占用状态 |
 | GET | `/receptions/{id}/ledger` | 该接待的命令台账 |
@@ -91,13 +185,13 @@ HTTP Basic 凭证由 `QA_BASIC_USER` / `QA_BASIC_PASSWORD` 配置（默认
 COMPLETING/RESTORING/TERMINATING)、`caller_waiting`、`in_consultation`、
 `original_consultant`、`successor_consultant`、桥 ID、`end_reason` 等。
 
-## 5. 媒体片段、录制授权与质检回放
+## 6. 媒体片段、录制授权与质检回放
 
 短文本片段代替音频。片段先由**模拟器接收**，在接收的同一时刻按真实腿/桥接
 拓扑给出回放资格并持久化，再以 `media.fragment` 事件回报控制器；控制器只消费
 接收时刻写下的结论，**绝不用片段送达控制器的时间、或回放时的桥状态重新判定**。
 
-### 5.1 模拟器片段接口
+### 6.1 模拟器片段接口
 
 `POST /media/fragments`，body：`{reception_id, seq, leg_id, text}`
 
@@ -118,7 +212,7 @@ COMPLETING/RESTORING/TERMINATING)、`caller_waiting`、`in_consultation`、
 由此，暖转接前后的合格片段接成**同一份记录**；DIALING 等待、CONSULT 两位顾问
 私聊（咨询桥里没有来电腿）、挂机后的片段均判不合格，不进入回放。
 
-### 5.2 授权轮次
+### 6.2 授权轮次
 
 - 来电**默认未授权**。`POST .../recording/consent` 开启一轮授权并返回授权编号；
   已有在录轮次时重复授权只返回原编号。每接待**至多一轮在录**，要开下一轮须先
@@ -130,7 +224,7 @@ COMPLETING/RESTORING/TERMINATING)、`caller_waiting`、`in_consultation`、
   的片段一定看得到本次决定（生效区间 `[granted_at, withdrawn_at)`，对照片段的
   模拟器接收时刻）。
 
-### 5.3 质检回放接口
+### 6.3 质检回放接口
 
 `GET /receptions/{id}/qa/replay`，本地演示用配置的 HTTP Basic 凭证
 （环境变量 `QA_BASIC_USER` / `QA_BASIC_PASSWORD`，默认 `qa` / `qa-password`）：
@@ -146,7 +240,7 @@ COMPLETING/RESTORING/TERMINATING)、`caller_waiting`、`in_consultation`、
   （`all_withdrawn`）、无授权范围内合格片段（`no_authorized_eligible_fragment`）
   等明确原因，`counts` 给出接收/合格/可见/扣留计数。
 
-### 5.4 可复现用法
+### 6.4 可复现用法
 
 ```bash
 scripts/run_simulator.sh     # 终端 A：模拟器，:8100
@@ -173,14 +267,17 @@ curl -s -X POST localhost:8000/receptions/<rid>/recording/withdraw \
 .venv/bin/python -I scripts/demo_quality_recording.py
 ```
 
-## 6. 模拟器 HTTP 接口与故障注入
+## 7. 模拟器 HTTP 接口与故障注入
 
 所有命令经 `POST /commands`，body 为 `{command_id, type, params}`，命令类型：
-`create_leg` / `answer_leg` / `disconnect_leg` / `bridge_legs` / `unbridge`。
+`create_leg` / `answer_leg` / `reject_leg` / `disconnect_leg` / `bridge_legs` / `unbridge`。
 
 - `GET /commands/{command_id}`：**凭命令号查询原结果**（响应丢失后的核清入口）。
 - `GET /snapshot`：腿、桥接、PENDING 命令的真实状态。
 - `POST /sim/hangup`：模拟真实电话侧挂机/掉线（会产生 `leg.disconnected` 事件）。
+- `POST /sim/answer`：模拟来电人响铃中真实接听（腿进 ACTIVE，`leg.answered` 事件）。
+- `POST /sim/reject`：模拟来电人响铃中**明确拒接**（仅 RINGING 可拒接，落
+  DISCONNECTED 并产生 `leg.rejected` 事件，与物理掉线区分）。
 - `GET /events` / `POST /events/replay`：查看 / 重放事件。
 - `POST /media/fragments` / `GET /media/fragments`：媒体片段接收（当时音路判定）/ 台账查询。
 - `PUT /config`：故障注入配置。
@@ -206,16 +303,17 @@ curl -X PUT localhost:8100/config -H 'content-type: application/json' -d '{
 }'
 ```
 
-## 7. 运行示例（真实 HTTP 子进程）
+## 8. 运行示例（真实 HTTP 子进程）
 
 ```bash
 .venv/bin/python -I scripts/demo_warm_transfer_success.py
 .venv/bin/python -I scripts/demo_dropped_response_then_hangup.py
 .venv/bin/python -I scripts/demo_restart_reconcile.py
 .venv/bin/python -I scripts/demo_quality_recording.py
+.venv/bin/python -I scripts/demo_callback_queue.py
 ```
 
-### 7.1 一条成功的暖转接（`demo_warm_transfer_success.py` 摘要）
+### 8.1 一条成功的暖转接（`demo_warm_transfer_success.py` 摘要）
 
 ```
 ① 受理：stage=NONE，桥 [caller, original]，两腿 ACTIVE
@@ -227,7 +325,7 @@ curl -X PUT localhost:8100/config -H 'content-type: application/json' -d '{
 ⑤ Alice 可立即接待新来电（无两份接待冲突）
 ```
 
-### 7.2 丢响应后来电先挂机（`demo_dropped_response_then_hangup.py` 摘要）
+### 8.2 丢响应后来电先挂机（`demo_dropped_response_then_hangup.py` 摘要）
 
 ```
 ① create_leg/answer_leg 注入 drop，auto_resolve_after=2.5s
@@ -240,7 +338,7 @@ curl -X PUT localhost:8100/config -H 'content-type: application/json' -d '{
    - 旧接待台账 5 条命令全部核清（SUCCESS/FAILED），无悬空命令
 ```
 
-### 7.3 暖转接中的质检回放与撤回（`demo_quality_recording.py` 摘要）
+### 8.3 暖转接中的质检回放与撤回（`demo_quality_recording.py` 摘要）
 
 ```
 ① 未授权片段：音路合格也不进质检（reason=not_authorized）
@@ -252,34 +350,60 @@ curl -X PUT localhost:8100/config -H 'content-type: application/json' -d '{
    质检接口无/错凭证均 401；无媒体记录的历史接待明确显示无可用记录
 ```
 
-## 8. 测试
+### 8.4 排队回呼（`demo_callback_queue.py` 摘要）
+
+```
+① 顾问全忙时登记回呼：QUEUED 不占席；同号同内容重试返回同一申请，
+   内容冲突 409
+② 顾问挂机释放后系统自动派发（无须重新提交），按编号升序选顾问并占席，
+   模拟器产生真实响铃
+③ 来电人接听：接待桥经快照确认后才发接待编号，该编号直接做暖转接+挂机
+④ 撤销与拨号相遇返回 202 处理中，最终确认 CANCELLED；迟到接听不能建立接待
+⑤ 响铃超时（4 秒）按写定截止时刻判未接通，清理电话资源并归还席位；
+   同一顾问席位立即承接下一份申请并成功接通
+⑥ 分组查询 queued/dialing/connected/not_connected
+```
+
+## 9. 测试
 
 ```bash
 .venv/bin/python -m pytest
 ```
 
-41 个集成测试在**单进程内挂载两个 ASGI 应用**，用自定义 transport 按 host 分发。
+60 个集成测试在**单进程内挂载两个 ASGI 应用**，用自定义 transport 按 host 分发。
 前 20 个覆盖：完整暖转接、单接待占用约束、禁止二次转接、拒绝/取消/腿中断恢复、
 来电挂机清理、原顾问掉线终态、丢响应命令号核清、迟到回报不复活终态、事件重复
 去重、事件丢弃靠快照收敛、明确失败落账、delay 不丢命令、挂机与交接相遇、重启
 续核等；`test_quality_recording.py` 的 21 个覆盖：默认未授权与历史无记录、授权
 幂等、撤回即时生效与跨重启/重放保持、再授权新旧轮隔离、结束后禁授权可撤回、
 片段号幂等与异内容拒绝、当时音路资格（私聊/等待/挂机/多桥歧义）、暖转接同记录
-归属、事件 drop/duplicate 重放、模拟器重启结论不可变、质检凭证等。
+归属、事件 drop/duplicate 重放、模拟器重启结论不可变、质检凭证等；
+`test_callback_queue.py` 的 19 个覆盖排队回呼：申请幂等与内容冲突、排队不占席、
+最早受理派发与顾问升序选择、暂时无顾问保留排位、真实响铃/接听后音路确认才发
+接待号（接待号可暖转接/挂机）、明确拒接/物理掉线/拨号失败/响铃超时分类收尾、
+截止时刻重启不延长、排队/拨号中撤销及竞争 202、取消后迟到接听不能建接待、
+已接通撤销返接待号、分组查询、丢响应同号续做（最多拨号一次）、重复拒接去重、
+迟到结果不释放他人席位、控制器与模拟器分别重启后核清在途回呼、超时后席位复用。
 
-## 9. 目录结构
+## 10. 目录结构
 
 ```
 simulator/            电话模拟器（独立 SQLite）
   store.py            腿/桥接/命令/事件/媒体片段/kv 表
-  service.py          原语、幂等命令台账、事件队列、片段接收与音路判定、后台 worker
-  client.py           控制器侧客户端（区分 success/failed/unknown）
-  app.py              FastAPI 路由与故障注入
+  service.py          原语（含明确拒接 reject_leg）、幂等命令台账、事件队列、
+                      片段接收与音路判定、显式失败落账、后台 worker
+  client.py           控制器侧客户端（区分 success/failed/unknown，事件回查）
+  app.py              FastAPI 路由、故障注入、/sim/answer 与 /sim/reject
 controller/           通话控制后端（独立 SQLite）
-  db.py               顾问/接待/命令台账/事件去重/授权轮次/片段/腿历史表
+  common.py           共享异常（Conflict/NotFound/SimUnavailable）与时间工具
+  db.py               顾问/接待/命令台账/事件去重/授权轮次/片段/腿历史/
+                      回呼申请/回呼信号表
   ids.py              确定性命令号与授权编号派生
-  service.py          暖转接状态机 + 对账收敛 + 授权轮次 + 片段入账 + 质检回放
-  app.py              FastAPI 路由（含质检 Basic 凭证）
-tests/                双 ASGI 进程内集成测试
-scripts/              启动脚本与四条端到端运行示例
+  service.py          暖转接状态机 + 对账收敛（编排回呼收敛）+ 授权轮次 +
+                      片段入账 + 质检回放
+  callbacks.py        排队回呼状态机：派发占席、拨号/响铃超时、撤销竞争、
+                      音路确认建接待、未接通清理与席位归还
+  app.py              FastAPI 路由（含质检 Basic 凭证、回呼接口）
+tests/                双 ASGI 进程内集成测试（含双服务分别重启夹具）
+scripts/              启动脚本与五条端到端运行示例（含 demo_callback_queue.py）
 ```

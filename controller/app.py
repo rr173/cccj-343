@@ -12,13 +12,9 @@ from pydantic import BaseModel, Field
 
 from simulator.client import SimClient
 
+from .common import Conflict, NotFound, SimUnavailable
 from .db import ControllerStore
-from .service import (
-    CallControlService,
-    Conflict,
-    NotFound,
-    SimUnavailable,
-)
+from .service import CallControlService
 
 SEED_CONSULTANTS = [
     ("c-alice", "Alice 顾问"),
@@ -46,6 +42,19 @@ class SimEventIn(BaseModel):
 
 class WithdrawConsentIn(BaseModel):
     consent_id: str = Field(..., description="要撤回的授权编号")
+
+
+class CallbackIn(BaseModel):
+    caller_phone: str = Field(..., examples=["13800001111"],
+                              description="回呼号码")
+    consultant_pool: list[str] = Field(
+        ..., min_length=1,
+        description="可接待的顾问编号集合（非空、自动去重并按升序规范化）")
+
+
+class RingTimeoutIn(BaseModel):
+    ring_timeout_seconds: float = Field(..., gt=0,
+                                        description="响铃超时时限（秒）")
 
 
 def create_app(
@@ -181,6 +190,41 @@ def create_app(
         """按接待编号读取回放：仅含接收当时音路合格且授权仍有效的片段，
         按模拟器接收顺序返回，可区分来电人与当时的接待顾问。"""
         return await svc.qa_replay(reception_id)
+
+    # ---------------- 排队回呼 ----------------
+    @app.post("/callbacks", status_code=201)
+    async def request_callback(body: CallbackIn):
+        """登记回呼申请：同号同内容重试返回同一申请，内容冲突 409 拒绝。"""
+        return await svc.callbacks.request_callback(
+            body.caller_phone, body.consultant_pool)
+
+    @app.get("/callbacks")
+    async def list_callbacks(group: str | None = None):
+        """查看回呼申请；可按 group 过滤：
+        queued（排队）/ dialing（回呼中）/ connected（已接通）/
+        not_connected（未接通）/ canceling（撤销处理中）。"""
+        return await svc.callbacks.list_callbacks(group)
+
+    @app.get("/callbacks/{callback_id}")
+    async def get_callback(callback_id: str):
+        return await svc.callbacks.get_callback(callback_id)
+
+    @app.post("/callbacks/{callback_id}/cancel")
+    async def cancel_callback(callback_id: str):
+        """撤销尚未接通的申请；与电话动作相遇返回 202 处理中，
+        已实际接通则返回该接待编号，之后走正常挂机流程。"""
+        status, view = await svc.callbacks.cancel_callback(callback_id)
+        return JSONResponse(status_code=status, content=view)
+
+    @app.get("/callbacks-config/ring-timeout")
+    async def get_ring_timeout():
+        return {"ring_timeout_seconds": await svc.callbacks.get_ring_timeout()}
+
+    @app.put("/callbacks-config/ring-timeout")
+    async def set_ring_timeout(body: RingTimeoutIn):
+        seconds = await svc.callbacks.set_ring_timeout(
+            body.ring_timeout_seconds)
+        return {"ring_timeout_seconds": seconds}
 
     # ---------------- 各方状态 ----------------
     @app.get("/status")

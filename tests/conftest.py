@@ -109,6 +109,8 @@ class Harness:
         新应用用原生 ASGI lifespan 驱动，避免两个 LifespanManager 嵌套冲突。
         """
         await self.ctrl_app.state.service.stop_reconciler()
+        # 关闭旧应用的数据库连接，避免新旧连接并发写同一 SQLite 文件
+        await self.ctrl_app.state.store.close()
         new_app = create_controller(
             self.ctrl_db, sim_base_url="http://sim",
             sim_transport=self.transport,
@@ -116,6 +118,22 @@ class Harness:
         await self._start_asgi(new_app)
         self.ctrl_app = new_app
         self.transport.apps["controller"] = new_app
+        self._extra_apps.append(new_app)
+
+    async def restart_simulator(self):
+        """模拟模拟器重启：新应用 + 同一份 SQLite（腿/桥接/命令/事件持久）。
+
+        必须先停 worker 并关闭旧应用的数据库连接，否则新旧两个连接并发
+        写同一个 SQLite 文件会触发 "database is locked"。
+        """
+        old = self.sim_app
+        await old.state.service.stop_workers()
+        await old.state.store.close()
+        new_app = create_simulator(
+            self.sim_db, event_transport=self.transport)
+        await self._start_asgi(new_app)
+        self.sim_app = new_app
+        self.transport.apps["sim"] = new_app
         self._extra_apps.append(new_app)
 
     async def _start_asgi(self, app):

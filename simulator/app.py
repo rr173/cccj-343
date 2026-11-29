@@ -54,6 +54,14 @@ class HangupIn(BaseModel):
     leg_id: str
 
 
+class RejectIn(BaseModel):
+    leg_id: str
+
+
+class AnswerIn(BaseModel):
+    leg_id: str
+
+
 class ReplayIn(BaseModel):
     event_id: str
 
@@ -108,6 +116,15 @@ def create_app(db_path: str | None = None, event_transport: Any = None) -> FastA
                 },
             )
 
+        if fault == "fail":
+            # 明确失败：只落 FAILED 台账，无任何电话副作用
+            record = await svc.record_explicit_failure(
+                cmd.command_id, cmd.type, cmd.params)
+            raise HTTPException(status_code=422, detail={
+                "message": record["error"],
+                "command_id": cmd.command_id,
+            })
+
         record, already = await svc.execute_command(
             cmd.command_id, cmd.type, cmd.params
         )
@@ -157,6 +174,24 @@ def create_app(db_path: str | None = None, event_transport: Any = None) -> FastA
             leg = await svc.disconnect_leg(body.leg_id)
         except SimError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        return {"leg": leg}
+
+    @app.post("/sim/reject")
+    async def sim_reject(body: RejectIn):
+        """模拟来电人在响铃中明确拒接（产生 leg.rejected 事件，区别于掉线）。"""
+        try:
+            leg = await svc.reject_leg(body.leg_id)
+        except SimError as exc:
+            raise HTTPException(status_code=422, detail={"message": str(exc)})
+        return {"leg": leg}
+
+    @app.post("/sim/answer")
+    async def sim_answer(body: AnswerIn):
+        """模拟来电人在响铃中真实接听（腿进入 ACTIVE，产生 leg.answered 事件）。"""
+        try:
+            leg = await svc.answer_leg(body.leg_id)
+        except SimError as exc:
+            raise HTTPException(status_code=422, detail={"message": str(exc)})
         return {"leg": leg}
 
     @app.get("/events")

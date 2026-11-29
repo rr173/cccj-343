@@ -17,29 +17,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from typing import Any
 
 from simulator.client import SimClient
 
+from .callbacks import CallbackService
+from .common import Conflict, NotFound, SimUnavailable, now
 from .db import ControllerStore
 from .ids import command_id, consent_id, reception_id
-
-
-def now() -> float:
-    return time.time()
-
-
-class Conflict(Exception):
-    """业务规则冲突（HTTP 409）。"""
-
-
-class NotFound(Exception):
-    """资源不存在（HTTP 404）。"""
-
-
-class SimUnavailable(Exception):
-    """模拟器不可用且无法对账（HTTP 503）。"""
 
 
 # 阶段常量
@@ -56,6 +41,9 @@ class CallControlService:
         self.lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
+        # 排队回呼：与直接受理、暖转接共用同一把锁、同一组顾问席位、
+        # 同一张命令台账
+        self.callbacks = CallbackService(store, sim, self.lock)
 
     # ==================================================================
     # 生命周期与后台对账
@@ -90,17 +78,24 @@ class CallControlService:
                 pass
 
     async def reconcile_all(self) -> None:
-        """一次完整对账：核台账 -> 按快照收敛各接待 -> 发现被动掉线。
+        """一次完整对账：核台账 -> 回呼派发/收敛 -> 按快照收敛各接待
+        -> 发现被动掉线。
 
         台账核清可能让模拟器补执行命令、改变真实拓扑，因此快照必须在
         核清之后重新拉取，绝不能用核清前的旧快照判断桥接是否建立。
+        回呼收敛排在接待收敛之前：回呼在这一轮真正接通后创建的接待，
+        同一轮就能被接待状态机接管；顾问释放后的自动派发也发生在这里，
+        无须前端重复提交。
         """
         async with self.lock:
             await self._reconcile_pending_commands()
-            snapshot = await self._safe_snapshot()
-            if snapshot is None:
-                return
-            index = self._index_snapshot(snapshot)
+            # 回呼：排队派发 + 在途申请收敛（内部自行拉取最新快照）
+            index = await self.callbacks.converge_all(None)
+            if index is None:
+                snapshot = await self._safe_snapshot()
+                if snapshot is None:
+                    return
+                index = self._index_snapshot(snapshot)
             for rec in await self.store.list_receptions():
                 if rec["state"] != "ACTIVE":
                     continue
@@ -433,6 +428,14 @@ class CallControlService:
             seen = await self.store.event_seen(event_id)
             if not seen:
                 await self.store.mark_event(event_id, payload, now())
+                # 回呼电话信号（拒接/掉线）：在去重之后、同一把锁内落信号；
+                # 接听不产生信号——是否接通一律以快照确认的音路为准。
+                if payload.get("event_type") in (
+                    "leg.rejected", "leg.disconnected"
+                ):
+                    await self.callbacks.handle_leg_signal(
+                        payload["event_type"],
+                        payload.get("leg_id", ""), event_id)
         if not seen:
             # 独立任务执行；锁竞争在 reconcile_all 入口自然排队
             asyncio.create_task(self._event_driven_reconcile())

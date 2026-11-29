@@ -96,6 +96,37 @@ CREATE TABLE IF NOT EXISTS kv(
     k TEXT PRIMARY KEY,
     v TEXT NOT NULL
 );
+-- 排队回呼申请。id 即预分配的接待编号：真正接通时用它建立接待，
+-- 模拟器腿/桥接 id 全部以该 id 命名，媒体片段的归属规则天然兼容。
+CREATE TABLE IF NOT EXISTS callback_requests(
+    id              TEXT PRIMARY KEY,
+    state           TEXT NOT NULL,          -- QUEUED / DIALING / CONNECTING /
+                                            -- CONNECTED / CANCELLED / CLOSED
+    caller_phone    TEXT NOT NULL,          -- 回呼号码
+    consultant_pool TEXT NOT NULL,          -- JSON 数组：可接待顾问编号集合
+    position_seq    INTEGER NOT NULL UNIQUE,-- 排位（受理顺序，最早受理最小）
+    consultant_id   TEXT,                   -- 本次拨号选中并占席的顾问
+    reception_id    TEXT,                   -- 接通后建立的接待编号（等于 id）
+    ring_deadline   REAL,                   -- 响铃超时绝对时刻：一次写入，
+                                            -- 重启/重送均不延长
+    end_reason      TEXT,
+    replayed        INTEGER NOT NULL DEFAULT 0,
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_callbacks_state_seq
+    ON callback_requests(state, position_seq);
+-- 模拟器腿事件信号（拒接/掉线/接听），供回呼收敛在快照之外区分
+-- "明确拒接" 与 "物理掉线"；事件丢失时仍有快照兜底判未接通。
+CREATE TABLE IF NOT EXISTS callback_signals(
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    leg_id      TEXT NOT NULL,
+    signal      TEXT NOT NULL,              -- rejected / disconnected / answered
+    event_id    TEXT NOT NULL,
+    created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_callback_signals_leg
+    ON callback_signals(leg_id, signal);
 """
 
 
@@ -391,3 +422,101 @@ class ControllerStore:
             (k, v),
         )
         await self.conn.commit()
+
+    # ---------- 排队回呼 ----------
+    async def insert_callback(self, cb: dict[str, Any]) -> None:
+        await self.conn.execute(
+            "INSERT INTO callback_requests(id,state,caller_phone,consultant_pool,"
+            "position_seq,consultant_id,reception_id,ring_deadline,end_reason,"
+            "replayed,created_at,updated_at) VALUES(:id,:state,:caller_phone,"
+            ":consultant_pool,:position_seq,:consultant_id,:reception_id,"
+            ":ring_deadline,:end_reason,:replayed,:created_at,:updated_at)",
+            {**cb, "consultant_pool": json.dumps(cb["consultant_pool"])},
+        )
+        await self.conn.commit()
+
+    async def get_callback(self, callback_id: str) -> dict[str, Any] | None:
+        row = await (
+            await self.conn.execute(
+                "SELECT * FROM callback_requests WHERE id=?", (callback_id,)
+            )
+        ).fetchone()
+        if row is None:
+            return None
+        out = dict(row)
+        out["consultant_pool"] = json.loads(out["consultant_pool"])
+        out["replayed"] = bool(out["replayed"])
+        return out
+
+    async def get_callback_by_phone(self, caller_phone: str) -> dict[str, Any] | None:
+        row = await (
+            await self.conn.execute(
+                "SELECT * FROM callback_requests WHERE caller_phone=?"
+                " ORDER BY position_seq DESC LIMIT 1", (caller_phone,))
+        ).fetchone()
+        if row is None:
+            return None
+        out = dict(row)
+        out["consultant_pool"] = json.loads(out["consultant_pool"])
+        out["replayed"] = bool(out["replayed"])
+        return out
+
+    async def list_callbacks(
+        self, states: tuple[str, ...] | None = None
+    ) -> list[dict[str, Any]]:
+        if states:
+            placeholders = ",".join("?" for _ in states)
+            rows = await self.conn.execute(
+                f"SELECT * FROM callback_requests WHERE state IN ({placeholders})"
+                " ORDER BY position_seq", states)
+        else:
+            rows = await self.conn.execute(
+                "SELECT * FROM callback_requests ORDER BY position_seq")
+        out = []
+        for r in [dict(x) async for x in rows]:
+            r["consultant_pool"] = json.loads(r["consultant_pool"])
+            r["replayed"] = bool(r["replayed"])
+            out.append(r)
+        return out
+
+    async def update_callback(
+        self, callback_id: str, fields: dict[str, Any], now: float
+    ) -> None:
+        fields = {**fields, "updated_at": now}
+        if "consultant_pool" in fields:
+            fields["consultant_pool"] = json.dumps(fields["consultant_pool"])
+        sets = ", ".join(f"{k}=:{k}" for k in fields)
+        fields["id"] = callback_id
+        await self.conn.execute(
+            f"UPDATE callback_requests SET {sets} WHERE id=:id", fields
+        )
+        await self.conn.commit()
+
+    async def next_callback_position(self) -> int:
+        row = await (
+            await self.conn.execute(
+                "SELECT COALESCE(MAX(position_seq), 0) + 1 AS next_seq"
+                " FROM callback_requests")
+        ).fetchone()
+        return row["next_seq"]
+
+    # ---------- 回呼电话事件信号 ----------
+    async def insert_callback_signal(
+        self, leg_id: str, signal: str, event_id: str, now: float
+    ) -> None:
+        await self.conn.execute(
+            "INSERT INTO callback_signals(leg_id,signal,event_id,created_at)"
+            " VALUES(?,?,?,?)",
+            (leg_id, signal, event_id, now),
+        )
+        await self.conn.commit()
+
+    async def callback_signal_exists(
+        self, leg_id: str, signal: str
+    ) -> bool:
+        row = await (
+            await self.conn.execute(
+                "SELECT 1 FROM callback_signals WHERE leg_id=? AND signal=?"
+                " LIMIT 1", (leg_id, signal))
+        ).fetchone()
+        return row is not None

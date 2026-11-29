@@ -70,3 +70,17 @@ class SimClient:
         resp = await self._client.get("/snapshot")
         resp.raise_for_status()
         return resp.json()
+
+    async def leg_events(self, leg_id: str) -> list[dict[str, Any]]:
+        """查询某条腿在模拟器侧的事件台账（持久事实，独立于 webhook 投递）。
+
+        用于在快照只看到 DISCONNECTED 时区分"明确拒接"与"物理掉线"：
+        webhook 可能延迟或被故障丢弃，但事件一旦产生就落库可查。
+        """
+        try:
+            resp = await self._client.get("/events")
+        except httpx.HTTPError:
+            return []
+        if resp.status_code != 200:
+            return []
+        return [e for e in resp.json() if e.get("leg_id") == leg_id]

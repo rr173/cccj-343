@@ -63,6 +63,12 @@ class SimService:
         async with self.lock:
             return await self._disconnect_leg_locked(leg_id)
 
+    async def reject_leg(self, leg_id: str) -> dict[str, Any]:
+        """来电人明确拒接：仅 RINGING 中的腿可拒接，落 DISCONNECTED 并
+        产生 leg.rejected 事件（与物理掉线的 leg.disconnected 区分）。"""
+        async with self.lock:
+            return await self._reject_leg_locked(leg_id)
+
     async def bridge_legs(
         self, bridge_id: str, leg_ids: list[str]
     ) -> dict[str, Any]:
@@ -166,32 +172,56 @@ class SimService:
                 "UPDATE legs SET state='DISCONNECTED', updated_at=? WHERE leg_id=?",
                 (now(), leg_id),
             )
-            await conn.execute(
-                "DELETE FROM bridge_members WHERE leg_id=?", (leg_id,)
-            )
-            # 没有活跃成员的桥接自动移除
-            rows = await conn.execute(
-                "SELECT bridge_id FROM bridges WHERE state='ESTABLISHED'"
-            )
-            bridges = [dict(r) async for r in rows]
-            for b in bridges:
-                members = await (
-                    await conn.execute(
-                        "SELECT COUNT(*) c FROM bridge_members WHERE bridge_id=?",
-                        (b["bridge_id"],),
-                    )
-                ).fetchone()
-                if members["c"] == 0:
-                    await conn.execute(
-                        "UPDATE bridges SET state='REMOVED', updated_at=?"
-                        " WHERE bridge_id=?",
-                        (now(), b["bridge_id"]),
-                    )
+            await self._remove_leg_from_bridges_locked(leg_id)
             await conn.commit()
             await self._enqueue_event_locked(
                 "leg.disconnected", leg_id, {"leg_type": leg["leg_type"]}
             )
         return await self._get_leg_locked(leg_id)
+
+    async def _reject_leg_locked(self, leg_id: str) -> dict[str, Any]:
+        """明确拒接：仅响铃中的腿可拒接，事件类型为 leg.rejected。"""
+        leg = await self._get_leg_or_404_locked(leg_id)
+        if leg["state"] == "DISCONNECTED":
+            return await self._get_leg_locked(leg_id)  # 幂等
+        if leg["state"] != "RINGING":
+            raise SimError(f"腿 {leg_id} 状态为 {leg['state']}，无法拒接（仅响铃中可拒接）")
+        conn = self.store.conn
+        await conn.execute(
+            "UPDATE legs SET state='DISCONNECTED', updated_at=? WHERE leg_id=?",
+            (now(), leg_id),
+        )
+        await self._remove_leg_from_bridges_locked(leg_id)
+        await conn.commit()
+        await self._enqueue_event_locked(
+            "leg.rejected", leg_id, {"leg_type": leg["leg_type"]}
+        )
+        return await self._get_leg_locked(leg_id)
+
+    async def _remove_leg_from_bridges_locked(self, leg_id: str) -> None:
+        """把一条腿从所有现存桥接中摘除，并清理空桥（调用时已持锁）。"""
+        conn = self.store.conn
+        await conn.execute(
+            "DELETE FROM bridge_members WHERE leg_id=?", (leg_id,)
+        )
+        # 没有活跃成员的桥接自动移除
+        rows = await conn.execute(
+            "SELECT bridge_id FROM bridges WHERE state='ESTABLISHED'"
+        )
+        bridges = [dict(r) async for r in rows]
+        for b in bridges:
+            members = await (
+                await conn.execute(
+                    "SELECT COUNT(*) c FROM bridge_members WHERE bridge_id=?",
+                    (b["bridge_id"],),
+                )
+            ).fetchone()
+            if members["c"] == 0:
+                await conn.execute(
+                    "UPDATE bridges SET state='REMOVED', updated_at=?"
+                    " WHERE bridge_id=?",
+                    (now(), b["bridge_id"]),
+                )
 
     async def _bridge_legs_locked(
         self, bridge_id: str, leg_ids: list[str]
@@ -524,6 +554,27 @@ class SimService:
             )
             await self.store.conn.commit()
 
+    async def record_explicit_failure(
+        self, command_id: str, command_type: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """fail 模式：命令只落 FAILED 台账，不产生任何电话副作用；
+        同号重放返回原 FAILED 记录，天然幂等。"""
+        async with self.lock:
+            existing = await self._get_command_locked(command_id)
+            if existing is not None:
+                return existing
+            ts = now()
+            error = f"注入的明确失败：命令 {command_type} 被故障配置拒绝执行"
+            await self.store.conn.execute(
+                "INSERT INTO commands(command_id,command_type,params,status,"
+                "result,error,run_after,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (command_id, command_type, json.dumps(params, sort_keys=True),
+                 "FAILED", None, error, 0.0, ts, ts),
+            )
+            await self.store.conn.commit()
+            return await self._get_command_locked(command_id)
+
     async def _apply_locked(
         self, command_type: str, params: dict[str, Any]
     ) -> tuple[dict | None, str | None]:
@@ -538,6 +589,9 @@ class SimService:
                 return {"leg": leg}, None
             if command_type == "disconnect_leg":
                 leg = await self._disconnect_leg_locked(params["leg_id"])
+                return {"leg": leg}, None
+            if command_type == "reject_leg":
+                leg = await self._reject_leg_locked(params["leg_id"])
                 return {"leg": leg}, None
             if command_type == "bridge_legs":
                 bridge = await self._bridge_legs_locked(
