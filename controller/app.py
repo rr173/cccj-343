@@ -57,6 +57,20 @@ class RingTimeoutIn(BaseModel):
                                         description="响铃超时时限（秒）")
 
 
+class PrepaidTopUpIn(BaseModel):
+    request_id: str = Field(..., min_length=1,
+                            description="账户内唯一的充值请求号（幂等键）")
+    amount_ms: int = Field(..., gt=0, description="充值毫秒数（正整数）")
+
+
+class PrepaidReceptionIn(BaseModel):
+    request_id: str = Field(..., min_length=1,
+                            description="账户内唯一的接待请求号（幂等键）")
+    caller_phone: str = Field(..., min_length=1, description="来电号码")
+    consultant_id: str = Field(..., min_length=1, description="指定顾问")
+    limit_ms: int = Field(..., gt=0, description="本次愿意预留的上限（正整数毫秒）")
+
+
 def create_app(
     controller_db: str | None = None,
     sim_base_url: str | None = None,
@@ -225,6 +239,35 @@ def create_app(
         seconds = await svc.callbacks.set_ring_timeout(
             body.ring_timeout_seconds)
         return {"ring_timeout_seconds": seconds}
+
+    # ---------------- 预付费接待 ----------------
+    @app.post("/prepaid/accounts/{account_id}/topups", status_code=201)
+    async def prepaid_top_up(account_id: str, body: PrepaidTopUpIn):
+        """为账户充值：同号同内容返回原充值结果，同号不同内容 409。"""
+        return await svc.prepaid.top_up(
+            account_id, body.request_id, body.amount_ms)
+
+    @app.get("/prepaid/accounts/{account_id}")
+    async def prepaid_account(account_id: str):
+        """账户可用时长、在途预留与每通接待的结算状态。"""
+        return await svc.prepaid.account_view(account_id)
+
+    @app.post("/prepaid/accounts/{account_id}/receptions", status_code=201)
+    async def prepaid_reception(account_id: str, body: PrepaidReceptionIn):
+        """受理预付费接待：确认顾问可用并一次性预留完整上限后建腿建桥。
+        余额不足或席位被占用时 409，且不产生预留或电话腿。"""
+        return await svc.prepaid.request_reception(
+            account_id, body.request_id, body.caller_phone,
+            body.consultant_id, body.limit_ms)
+
+    @app.get("/prepaid/receptions")
+    async def prepaid_receptions():
+        return await svc.prepaid.list_receptions()
+
+    @app.get("/prepaid/receptions/{reception_id}")
+    async def prepaid_reception_status(reception_id: str):
+        """查看单通预付费接待：结算状态、结清后的实际用量与退回时长。"""
+        return await svc.prepaid.reception_view(reception_id)
 
     # ---------------- 各方状态 ----------------
     @app.get("/status")

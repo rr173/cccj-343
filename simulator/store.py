@@ -65,6 +65,36 @@ CREATE TABLE IF NOT EXISTS kv(
     k TEXT PRIMARY KEY,
     v TEXT NOT NULL
 );
+-- 预付费接待：模拟器侧独立维护的计费账本。
+-- 控制器在受理时登记接待编号与预留上限；此后计费完全按模拟器自己的
+-- 真实音路拓扑与墙上时钟累计，不依赖控制器在线，也不依赖媒体片段。
+CREATE TABLE IF NOT EXISTS prepaid_receptions(
+    reception_id   TEXT PRIMARY KEY,
+    account_id     TEXT NOT NULL,
+    request_id     TEXT NOT NULL,
+    limit_ms       INTEGER NOT NULL,       -- 本次预留上限（正整数毫秒）
+    used_ms        INTEGER NOT NULL DEFAULT 0,
+    state          TEXT NOT NULL,          -- ACTIVE / EXHAUSTED / FINALIZED
+    billing_active INTEGER NOT NULL DEFAULT 0,  -- 当前是否处于计费音路
+    last_tick      REAL NOT NULL,          -- 上一个计费边界时刻
+    exhausted_at   REAL,                   -- 额度用尽的精确时刻
+    closed_at      REAL,                   -- 控制器结算/关闭时刻
+    created_at     REAL NOT NULL,
+    updated_at     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prepaid_state
+    ON prepaid_receptions(state);
+-- 预付费接待名下的腿身份：来电腿 / 顾问腿（含暖转接接任腿）。
+-- 计费音路与质检资格同规则：来电腿 + 本次接待的一条顾问腿、唯一两人桥。
+CREATE TABLE IF NOT EXISTS prepaid_legs(
+    reception_id  TEXT NOT NULL,
+    leg_id        TEXT NOT NULL,
+    role          TEXT NOT NULL,          -- caller / consultant
+    consultant_id TEXT,
+    PRIMARY KEY (reception_id, leg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_prepaid_legs_leg
+    ON prepaid_legs(leg_id);
 """
 
 DEFAULT_CONFIG: dict[str, Any] = {

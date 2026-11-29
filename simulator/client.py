@@ -84,3 +84,22 @@ class SimClient:
         if resp.status_code != 200:
             return []
         return [e for e in resp.json() if e.get("leg_id") == leg_id]
+
+    async def prepaid_report(
+        self, reception_id: str
+    ) -> dict[str, Any] | None:
+        """模拟器侧预付费账本：已确认用量、剩余、是否仍在计费。
+
+        模拟器不可达时返回 None（用量未知，控制器保留预留不结算）。
+        404 表示该接待不是预付费接待（模拟器无此记录）。
+        """
+        try:
+            resp = await self._client.get(
+                f"/prepaid/receptions/{reception_id}")
+        except httpx.HTTPError:
+            return None
+        if resp.status_code == 404:
+            return {"state": "absent", "reception_id": reception_id}
+        if resp.status_code != 200:
+            return None
+        return resp.json()

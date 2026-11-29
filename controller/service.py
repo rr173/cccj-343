@@ -25,6 +25,7 @@ from .callbacks import CallbackService
 from .common import Conflict, NotFound, SimUnavailable, now
 from .db import ControllerStore
 from .ids import command_id, consent_id, reception_id
+from .prepaid import PrepaidService
 
 
 # 阶段常量
@@ -44,6 +45,8 @@ class CallControlService:
         # 排队回呼：与直接受理、暖转接共用同一把锁、同一组顾问席位、
         # 同一张命令台账
         self.callbacks = CallbackService(store, sim, self.lock)
+        # 预付费：账户余额/预留/请求幂等/结算，复用同一把锁与命令台账
+        self.prepaid = PrepaidService(store, sim, self.lock, self)
 
     # ==================================================================
     # 生命周期与后台对账
@@ -112,6 +115,8 @@ class CallControlService:
             for rec in await self.store.list_receptions():
                 if rec["state"] == "ACTIVE":
                     await self._passive_disconnect_check(rec, index)
+            # 预付费收尾：模拟器已确认耗尽 / 结束后尚未结算的接待
+            await self.prepaid.converge()
 
     # ==================================================================
     # 命令台账
@@ -296,6 +301,10 @@ class CallControlService:
             succ_leg = f"leg-{reception_id_}-successor"
             await self._issue(reception_id_, "create-successor", "create_leg",
                               {"leg_id": succ_leg, "leg_type": "consultant"})
+            # 预付费接待：接任腿也要登记到模拟器计费账本，
+            # 交接后的新桥才能继续用同一预留上限计费
+            await self.prepaid.register_successor(
+                reception_id_, succ_leg, successor_consultant)
             ts = now()
             # 接任腿的顾问身份在创建时即固定，交接完成后片段仍能正确归属
             await self.store.upsert_reception_leg(
@@ -398,6 +407,10 @@ class CallControlService:
                 self._decorate(r) for r in await self.store.list_receptions()
             ]
             return {"consultants": consultants, "receptions": receptions}
+
+    async def _index_or_empty(self) -> dict[str, Any]:
+        index = await self._fresh_index()
+        return index if index is not None else {"legs": {}, "bridges": {}}
 
     async def ledger(self, reception_id_: str | None = None) -> list[dict[str, Any]]:
         async with self.lock:
@@ -781,6 +794,8 @@ class CallControlService:
         await self.store.update_reception(rid, {
             "state": "ENDED", "stage": TERMINATING, "end_reason": reason,
         }, ts)
+        # 预付费接待：在 ENDED 落定后按模拟器确认的用量结算并退还预留
+        await self.prepaid.on_reception_ended(rid, reason)
 
     async def _passive_disconnect_check(
         self, rec: dict[str, Any], index: dict[str, Any]

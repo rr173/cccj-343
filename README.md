@@ -139,6 +139,93 @@ QUEUED ──派发占席──▶ DIALING（顾问腿系统自动摘机；来�
 `ring_timeout` / `caller_disconnected` / `dial_failed` / `cancelled`）、
 `replayed`。
 
+### 3.7 预付费接待（按账户购买通话时长）
+
+同一账户可**同时为多通咨询预留时长**；各通预留之和永不超过账户已购时长。
+预付费接待仍然是普通接待（同一张 `receptions` 表），因此暖转接、挂机等
+既有入口全部沿用；普通接待与排队回呼**不纳入**预付费。
+
+### 3.7.1 账户、幂等与并发预留
+
+- 每个账户维护两项：`available_ms`（尚未预留的可用余额）与
+  `reserved_ms`（所有未结束接待的预留之和）。充值只增加可用余额，
+  **不提高任何已受理接待的 `limit_ms`**。
+- 充值与发起接待都按 **(账户, 请求号)** 幂等：同号同内容返回原充值结果 /
+  原接待（`replayed=true`），同号不同内容（含充值与接待互串）**409**。
+- 受理事务一次性完成：确认顾问 `FREE` → 条件 UPDATE 原子预留完整
+  `limit_ms` → 落主接待 / 预付费接待 / 请求 / 腿身份 / 占席，缺一不可。
+  余额不足或席位被占用时 **409**，且**不产生预留、不产生任何电话腿**；
+  并发请求只能使用尚未预留的余额。
+- 充值量与本次预留上限都必须是**正整数毫秒**（请求体 `gt=0`）。
+
+### 3.7.2 计费规则（模拟器侧，独立于控制器）
+
+- 只按**真实音路**累计毫秒：**来电腿和本次接待的一条顾问腿都 ACTIVE，
+  且同处一座只含这两条腿的桥，两条腿都不在任何其它桥里**才计费。
+- 暖转接**响铃期间**（DIALING，原接待桥仍成立）**继续计费**；**来电等待**
+  （桥已拆）、**顾问私聊**（咨询桥没有来电腿）、**音路不明确**（腿在多座桥）
+  时**暂停**；恢复原接待或正式交接成功后**继续用同一预留余额**计费。
+  接任腿也登记进模拟器账本，交接后的新桥照样计费。
+- 按模拟器实际音路生效的**时刻**累计，**媒体片段的有无、控制器收到回报的
+  时间均不影响计费**。
+- 计费完全在模拟器内完成：控制器停摆时，模拟器仍按墙上时钟累计。
+
+### 3.7.3 耗尽
+
+- 额度用尽时，模拟器**即使联系不到控制器也自行切断**该接待的音路
+  （拆掉所有含其登记腿的桥），并记下精确耗尽时刻。
+- 耗尽之后**迟到的桥接命令一律 422 拒绝**、迟到的接通也不得让音路复通，
+  且不再形成合格的质检片段（`reason="prepaid_exhausted"`）。
+- 模拟器重启时以**停机前最后确认的音路**为准计入停机期间，**最多计到
+  耗尽时刻**；停机前处于暂停（如私聊）则重启后**继续暂停**，不补计停机
+  时长。重新接受电话/媒体操作前先落实已到期的切断。
+
+### 3.7.4 结算与重启收尾
+
+- 接待结束时向模拟器取回**已确认用量**并结算：`used_ms + returned_ms =
+  limit_ms`，只退回未用时长；**失败且从未通话**的接待（用量 0）退回全部预留。
+- 结算以条件 UPDATE 把 `settlement_state` 置 `SETTLED` 并释放预留，
+  只发生一次：**重复回报、重复对账、服务重启都不能重复扣费或退款**。
+- 控制器恢复后继续收尾：模拟器账本已耗尽但主接待仍在 `ACTIVE` 时，
+  控制器按终态结束接待（`end_reason=prepaid_exhausted`）再结算；已结束但
+  未结清的接待在对账循环里重试结算；**结算时联系不到模拟器（电话结果未明）
+  则保留预留（`HELD`）**，绝不臆测用量。
+
+### 3.7.5 接口与用法
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/prepaid/accounts/{account_id}/topups` | 充值 `{request_id, amount_ms}`，同号幂等/冲突 |
+| GET | `/prepaid/accounts/{account_id}` | 可用/预留时长与每通接待结算状态 |
+| POST | `/prepaid/accounts/{account_id}/receptions` | 受理 `{request_id, caller_phone, consultant_id, limit_ms}` |
+| GET | `/prepaid/receptions` | 全部预付费接待与结算状态 |
+| GET | `/prepaid/receptions/{id}` | 单通结算状态（结清后含实际用量与退回时长） |
+
+```bash
+# 1) 充值 6000ms
+curl -s -X POST localhost:8000/prepaid/accounts/acct-corp/topups \
+  -H 'content-type: application/json' \
+  -d '{"request_id":"topup-001","amount_ms":6000}'
+# 2) 并行发起两通（上限之和不超过已购时长）
+curl -s -X POST localhost:8000/prepaid/accounts/acct-corp/receptions \
+  -H 'content-type: application/json' \
+  -d '{"request_id":"call-001","caller_phone":"138...","consultant_id":"c-alice","limit_ms":4000}'
+curl -s -X POST localhost:8000/prepaid/accounts/acct-corp/receptions \
+  -H 'content-type: application/json' \
+  -d '{"request_id":"call-002","caller_phone":"139...","consultant_id":"c-bob","limit_ms":1000}'
+# 3) 查看账户可用/预留与每通结算状态
+curl -s localhost:8000/prepaid/accounts/acct-corp
+# 4) 挂机后按实际用量结算，查看退回时长
+curl -s localhost:8000/prepaid/receptions/<rid>
+```
+
+端到端演示（真实 HTTP 双服务；含并发预留、暖转接暂停/恢复、控制器停摆时
+模拟器自行耗尽、迟到桥接被拒、按实际用量结算与重复对账幂等）：
+
+```bash
+.venv/bin/python -I scripts/demo_prepaid_reception.py
+```
+
 ## 4. 启动
 
 ```bash
@@ -170,6 +257,11 @@ HTTP Basic 凭证由 `QA_BASIC_USER` / `QA_BASIC_PASSWORD` 配置（默认
 | GET | `/callbacks/{id}` | 查看单份回呼申请（含未接通原因） |
 | POST | `/callbacks/{id}/cancel` | 撤销未接通申请（竞争 202；已接通返接待号） |
 | GET/PUT | `/callbacks-config/ring-timeout` | 读取/配置响铃超时时限（秒） |
+| POST | `/prepaid/accounts/{account_id}/topups` | 预付费账户充值（幂等，详见 §3.7） |
+| GET | `/prepaid/accounts/{account_id}` | 账户可用时长、在途预留与结算状态 |
+| POST | `/prepaid/accounts/{account_id}/receptions` | 发起预付费接待（确认顾问并预留完整上限） |
+| GET | `/prepaid/receptions` | 全部预付费接待与结算状态 |
+| GET | `/prepaid/receptions/{id}` | 单通预付费接待结算状态（含实际用量/退回） |
 | POST | `/receptions/{id}/recording/consent` | 来电人授权录制（重复提交只返回原授权编号） |
 | POST | `/receptions/{id}/recording/withdraw` | 按授权编号撤回（body `{consent_id}`，结束后仍可撤回） |
 | GET | `/receptions/{id}/recording/consents` | 查看该接待的授权轮次 |
@@ -311,6 +403,7 @@ curl -X PUT localhost:8100/config -H 'content-type: application/json' -d '{
 .venv/bin/python -I scripts/demo_restart_reconcile.py
 .venv/bin/python -I scripts/demo_quality_recording.py
 .venv/bin/python -I scripts/demo_callback_queue.py
+.venv/bin/python -I scripts/demo_prepaid_reception.py
 ```
 
 ### 8.1 一条成功的暖转接（`demo_warm_transfer_success.py` 摘要）
@@ -364,13 +457,24 @@ curl -X PUT localhost:8100/config -H 'content-type: application/json' -d '{
 ⑥ 分组查询 queued/dialing/connected/not_connected
 ```
 
+### 8.5 预付费接待（`demo_prepaid_reception.py` 摘要）
+
+```
+① 充值幂等（同号同内容返原结果，不同金额 409）
+② 同一账户并发预留：4000ms + 1000ms ≤ 已购 6000ms；余额不足 409 且无电话腿
+③ 暖转接：响铃继续计费，私聊暂停（用量几乎不增），交接后继续同一预留
+④ 挂机结算：实际用量 + 退回 = 上限，退回未用时长
+⑤ 控制器停摆时模拟器自行耗尽并切断音路；迟到桥接 422 拒绝
+⑥ 结算只做一次，重复对账不重复扣费/退款；逐通显示结算状态
+```
+
 ## 9. 测试
 
 ```bash
 .venv/bin/python -m pytest
 ```
 
-60 个集成测试在**单进程内挂载两个 ASGI 应用**，用自定义 transport 按 host 分发。
+78 个集成测试在**单进程内挂载两个 ASGI 应用**，用自定义 transport 按 host 分发。
 前 20 个覆盖：完整暖转接、单接待占用约束、禁止二次转接、拒绝/取消/腿中断恢复、
 来电挂机清理、原顾问掉线终态、丢响应命令号核清、迟到回报不复活终态、事件重复
 去重、事件丢弃靠快照收敛、明确失败落账、delay 不丢命令、挂机与交接相遇、重启
@@ -384,26 +488,36 @@ curl -X PUT localhost:8100/config -H 'content-type: application/json' -d '{
 截止时刻重启不延长、排队/拨号中撤销及竞争 202、取消后迟到接听不能建接待、
 已接通撤销返接待号、分组查询、丢响应同号续做（最多拨号一次）、重复拒接去重、
 迟到结果不释放他人席位、控制器与模拟器分别重启后核清在途回呼、超时后席位复用。
+`test_prepaid_reception.py` 的 18 个覆盖预付费：充值/接待请求号幂等与互串冲突、
+并发预留不超已购时长、席位占用与余额不足拒绝且无痕迹、充值不提高已受理上限、
+暖转接响铃继续/私聊暂停/交接后继续同一预留、取消转接恢复计费、片段与回报
+时间不影响计费、耗尽自停与迟到桥接拒绝、耗尽后无合格片段、控制器停摆后
+恢复结算且不重复扣费、只退未用时长、未通话退全部、模拟器停机计入停机期间
+最多计到耗尽、停机前暂停则继续暂停、控制器重启后完成结算且不重复扣费、
+联系不到模拟器时保留预留待确认、模拟器拒绝登记时受理回滚、普通接待与排队
+回呼不纳入预付费。
 
 ## 10. 目录结构
 
 ```
 simulator/            电话模拟器（独立 SQLite）
-  store.py            腿/桥接/命令/事件/媒体片段/kv 表
+  store.py            腿/桥接/命令/事件/媒体片段/预付费账户与腿/kv 表
   service.py          原语（含明确拒接 reject_leg）、幂等命令台账、事件队列、
                       片段接收与音路判定、显式失败落账、后台 worker
+  prepaid.py          预付费计费引擎：按真实音路累计、耗尽自停、重启恢复
   client.py           控制器侧客户端（区分 success/failed/unknown，事件回查）
   app.py              FastAPI 路由、故障注入、/sim/answer 与 /sim/reject
 controller/           通话控制后端（独立 SQLite）
   common.py           共享异常（Conflict/NotFound/SimUnavailable）与时间工具
   db.py               顾问/接待/命令台账/事件去重/授权轮次/片段/腿历史/
-                      回呼申请/回呼信号表
+                      回呼申请/回呼信号表/预付费账户与请求幂等表
   ids.py              确定性命令号与授权编号派生
-  service.py          暖转接状态机 + 对账收敛（编排回呼收敛）+ 授权轮次 +
+  service.py          暖转接状态机 + 对账收敛（编排回呼与预付费收敛）+ 授权轮次 +
                       片段入账 + 质检回放
   callbacks.py        排队回呼状态机：派发占席、拨号/响铃超时、撤销竞争、
                       音路确认建接待、未接通清理与席位归还
-  app.py              FastAPI 路由（含质检 Basic 凭证、回呼接口）
+  prepaid.py          预付费账户/请求幂等/受理预留/结算编排
+  app.py              FastAPI 路由（含质检 Basic 凭证、回呼接口、预付费接口）
 tests/                双 ASGI 进程内集成测试（含双服务分别重启夹具）
-scripts/              启动脚本与五条端到端运行示例（含 demo_callback_queue.py）
+scripts/              启动脚本与六条端到端运行示例（含 demo_prepaid_reception.py）
 ```

@@ -23,6 +23,7 @@ from typing import Any
 
 import httpx
 
+from .prepaid import PrepaidEngine
 from .store import Store
 
 
@@ -47,6 +48,9 @@ class SimService:
         self._delivery_task: asyncio.Task | None = None
         self._delivery_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._stop = asyncio.Event()
+        # 预付费计费：独立于控制器，按真实音路与墙上时钟累计，
+        # 额度用尽时自行切断音路
+        self.prepaid = PrepaidEngine(store, self)
 
     # ================================================================
     # 腿与桥接原语（公开版：加锁）
@@ -83,6 +87,20 @@ class SimService:
         """电话系统当前真实状态——所有业务判断的唯一事实来源。"""
         async with self.lock:
             return await self._snapshot_locked()
+
+    async def recover_prepaid(self) -> None:
+        """服务启动、重新接受电话/媒体操作前落实预付费恢复与切断。"""
+        async with self.lock:
+            await self.prepaid.recover_locked()
+
+    async def report_prepaid(self, reception_id: str) -> dict[str, Any] | None:
+        """模拟器侧预付费账本（控制器对账与演示查询用）。"""
+        async with self.lock:
+            return await self.prepaid.status_locked(reception_id)
+
+    async def list_prepaid(self) -> list[dict[str, Any]]:
+        async with self.lock:
+            return await self.prepaid.list_locked()
 
     # ================================================================
     # 媒体片段（短文本代替音频）
@@ -145,6 +163,8 @@ class SimService:
             (leg_id, leg_type, "RINGING", ts, ts),
         )
         await conn.commit()
+        # 新腿出现不改变音路；但仍以此刻刷新一次计费边界
+        await self.prepaid.recompute_legs_locked([leg_id], ts)
         return await self._get_leg_locked(leg_id)
 
     async def _answer_leg_locked(self, leg_id: str) -> dict[str, Any]:
@@ -152,15 +172,22 @@ class SimService:
         if leg["state"] == "ACTIVE":
             return leg  # 幂等：重复接通
         if leg["state"] == "DISCONNECTED":
-            raise SimError(f"腿 {leg_id} 已断开，无法接通")
+            # 额度耗尽后模拟器会自行切断音路；迟到的接通不得让音路复通
+            raise SimError(
+                f"腿 {leg_id} 已断开，无法接通"
+                + ("（所属预付费接待额度已耗尽）"
+                   if await self.prepaid.leg_reception_exhausted_locked(leg_id)
+                   else ""))
+        ts = now()
         await self.store.conn.execute(
             "UPDATE legs SET state='ACTIVE', updated_at=? WHERE leg_id=?",
-            (now(), leg_id),
+            (ts, leg_id),
         )
         await self.store.conn.commit()
         await self._enqueue_event_locked(
             "leg.answered", leg_id, {"leg_type": leg["leg_type"]}
         )
+        await self.prepaid.recompute_legs_locked([leg_id], ts)
         return await self._get_leg_locked(leg_id)
 
     async def _disconnect_leg_locked(self, leg_id: str) -> dict[str, Any]:
@@ -168,15 +195,17 @@ class SimService:
         leg = await self._get_leg_or_404_locked(leg_id)
         conn = self.store.conn
         if leg["state"] != "DISCONNECTED":
+            ts = now()
             await conn.execute(
                 "UPDATE legs SET state='DISCONNECTED', updated_at=? WHERE leg_id=?",
-                (now(), leg_id),
+                (ts, leg_id),
             )
             await self._remove_leg_from_bridges_locked(leg_id)
             await conn.commit()
             await self._enqueue_event_locked(
                 "leg.disconnected", leg_id, {"leg_type": leg["leg_type"]}
             )
+            await self.prepaid.recompute_legs_locked([leg_id], ts)
         return await self._get_leg_locked(leg_id)
 
     async def _reject_leg_locked(self, leg_id: str) -> dict[str, Any]:
@@ -187,15 +216,17 @@ class SimService:
         if leg["state"] != "RINGING":
             raise SimError(f"腿 {leg_id} 状态为 {leg['state']}，无法拒接（仅响铃中可拒接）")
         conn = self.store.conn
+        ts = now()
         await conn.execute(
             "UPDATE legs SET state='DISCONNECTED', updated_at=? WHERE leg_id=?",
-            (now(), leg_id),
+            (ts, leg_id),
         )
         await self._remove_leg_from_bridges_locked(leg_id)
         await conn.commit()
         await self._enqueue_event_locked(
             "leg.rejected", leg_id, {"leg_type": leg["leg_type"]}
         )
+        await self.prepaid.recompute_legs_locked([leg_id], ts)
         return await self._get_leg_locked(leg_id)
 
     async def _remove_leg_from_bridges_locked(self, leg_id: str) -> None:
@@ -227,6 +258,11 @@ class SimService:
         self, bridge_id: str, leg_ids: list[str]
     ) -> dict[str, Any]:
         conn = self.store.conn
+        # 已耗尽/已结算的预付费接待：迟到的建桥不得让音路复通
+        if await self.prepaid.blocked_legs_locked(leg_ids):
+            raise SimError(
+                f"腿 {sorted(leg_ids)} 所属预付费接待额度已耗尽或已结算，"
+                "拒绝建立音路")
         for lid in leg_ids:
             leg = await self._get_leg_or_404_locked(lid)
             if leg["state"] != "ACTIVE":
@@ -252,6 +288,7 @@ class SimService:
         await conn.commit()
         if row and row["state"] == "REMOVED":
             pass  # 桥接 id 重建，成员已按本次请求写入
+        await self.prepaid.recompute_legs_locked(leg_ids, ts)
         return await self._get_bridge_locked(bridge_id)
 
     async def _unbridge_locked(self, bridge_id: str) -> dict[str, Any]:
@@ -264,14 +301,19 @@ class SimService:
         ).fetchone()
         if row is None:
             return {"bridge_id": bridge_id, "state": "REMOVED", "members": []}
+        members = [r["leg_id"] async for r in await conn.execute(
+            "SELECT leg_id FROM bridge_members WHERE bridge_id=?",
+            (bridge_id,))]
+        ts = now()
         await conn.execute(
             "UPDATE bridges SET state='REMOVED', updated_at=? WHERE bridge_id=?",
-            (now(), bridge_id),
+            (ts, bridge_id),
         )
         await conn.execute(
             "DELETE FROM bridge_members WHERE bridge_id=?", (bridge_id,)
         )
         await conn.commit()
+        await self.prepaid.recompute_legs_locked(members, ts)
         return {"bridge_id": bridge_id, "state": "REMOVED", "members": []}
 
     async def _snapshot_locked(self) -> dict[str, Any]:
@@ -334,8 +376,13 @@ class SimService:
         if leg_row is None:
             raise SimError(f"说话腿 {leg_id} 不存在")
         ts = now()
+        # 预付费接待在额度耗尽时先落实切断，再判定片段资格。
+        # 耗尽后不再允许形成合格质检片段（音路已被停止）。
+        await self.prepaid.recompute_legs_locked([leg_id], ts)
         eligible, reason, evidence = await self._evaluate_audio_path_locked(
             leg_id, ts)
+        if await self.prepaid.leg_reception_exhausted_locked(leg_id):
+            eligible, reason = False, "prepaid_exhausted"
         event_id = f"evt-frag-{uuid.uuid4().hex[:12]}"
         await conn.execute(
             "INSERT INTO media_fragments(reception_id,seq,leg_id,text,"
@@ -600,6 +647,20 @@ class SimService:
             if command_type == "unbridge":
                 bridge = await self._unbridge_locked(params["bridge_id"])
                 return {"bridge": bridge}, None
+            if command_type == "prepaid_register_leg":
+                await self.prepaid.add_leg_locked(
+                    params["reception_id"], params["leg_id"],
+                    params["role"], params.get("consultant_id"))
+                return {"registered": True}, None
+            if command_type == "prepaid_open":
+                await self.prepaid.ensure_open_locked(
+                    params["reception_id"], params["account_id"],
+                    params["request_id"], params["limit_ms"])
+                return {"opened": True}, None
+            if command_type == "prepaid_close":
+                settlement = await self.prepaid.close_locked(
+                    params["reception_id"])
+                return {"settlement": settlement}, None
             raise SimError(f"未知命令类型 {command_type}")
         except SimError as exc:
             return None, str(exc)
@@ -633,6 +694,12 @@ class SimService:
         fault = (cfg.get("event_faults") or {}).get(event_type, "normal")
         event_id = f"evt-{uuid.uuid4().hex[:12]}"
         ts = now()
+        # 事件产生即是一个计费边界：先把截至此刻的用量计入相应预付费接待，
+        # 再按真实拓扑决定下一段是否继续计费。已耗尽则不再投递该腿事件。
+        await self.prepaid.recompute_legs_locked([leg_id], ts)
+        if event_type != "leg.disconnected" and leg_id and \
+                await self.prepaid.leg_reception_exhausted_locked(leg_id):
+            return
         run_after = ts + cfg["event_delay_seconds"] if fault == "delay" else ts
         await self.store.conn.execute(
             "INSERT INTO events(event_id,event_type,leg_id,data,status,"
@@ -698,11 +765,17 @@ class SimService:
             try:
                 await self._process_due_commands()
                 await self._process_due_events()
+                await self._tick_prepaid()
             except asyncio.CancelledError:
                 raise
             except Exception:  # worker 永不因单次异常退出
                 pass
             await asyncio.sleep(0.2)
+
+    async def _tick_prepaid(self) -> None:
+        """周期累计计费用量；用尽时自行切断音路（不依赖控制器）。"""
+        async with self.lock:
+            await self.prepaid.tick_all_locked()
 
     async def _process_due_commands(self) -> None:
         async with self.lock:

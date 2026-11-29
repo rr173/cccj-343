@@ -79,6 +79,9 @@ def create_app(db_path: str | None = None, event_transport: Any = None) -> FastA
     @app.on_event("startup")
     async def _startup() -> None:
         await app.state.store.connect()
+        # 重新接受电话/媒体操作前：落实已到期的预付费切断，并按停机前
+        # 最后确认的音路计入停机期间（最多计到耗尽时刻）
+        await app.state.service.recover_prepaid()
         app.state.service.start_workers()
 
     @app.on_event("shutdown")
@@ -231,6 +234,20 @@ def create_app(db_path: str | None = None, event_transport: Any = None) -> FastA
     @app.get("/media/fragments")
     async def list_fragments(reception_id: str | None = None):
         return await svc.list_fragments(reception_id)
+
+    # ---------------- 预付费计费账本 ----------------
+    @app.get("/prepaid/receptions/{reception_id}")
+    async def get_prepaid(reception_id: str):
+        """模拟器侧预付费账本：实际用量、剩余、是否在计费、耗尽时刻。"""
+        view = await svc.report_prepaid(reception_id)
+        if view is None:
+            raise HTTPException(status_code=404, detail={
+                "message": f"接待 {reception_id} 不是预付费接待"})
+        return view
+
+    @app.get("/prepaid/receptions")
+    async def list_prepaid():
+        return await svc.list_prepaid()
 
     @app.post("/test/reset")
     async def test_reset():

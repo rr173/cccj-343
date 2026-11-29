@@ -127,6 +127,54 @@ CREATE TABLE IF NOT EXISTS callback_signals(
 );
 CREATE INDEX IF NOT EXISTS idx_callback_signals_leg
     ON callback_signals(leg_id, signal);
+-- 预付费账户：balance_ms 为「尚未预留」的可用余额，reserved_ms 为
+-- 所有未结束接待当前预留之和。充值只增加可用余额，不提高已受理上限。
+CREATE TABLE IF NOT EXISTS prepaid_accounts(
+    account_id  TEXT PRIMARY KEY,
+    balance_ms  INTEGER NOT NULL,             -- 可用（未预留）时长
+    reserved_ms INTEGER NOT NULL,             -- 在途预留合计
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL
+);
+-- 预付费请求幂等表：(账户, 请求号) 唯一。同号同内容返回原结果，
+-- 同号不同内容（含充值与发起接待互串）一律冲突。
+CREATE TABLE IF NOT EXISTS prepaid_requests(
+    account_id   TEXT NOT NULL,
+    request_id   TEXT NOT NULL,
+    kind         TEXT NOT NULL,               -- topup / reception
+    fingerprint  TEXT NOT NULL,               -- 规范化内容指纹
+    topup_id     TEXT,
+    reception_id TEXT,
+    created_at   REAL NOT NULL,
+    PRIMARY KEY (account_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS prepaid_topups(
+    topup_id        TEXT PRIMARY KEY,
+    account_id      TEXT NOT NULL,
+    request_id      TEXT NOT NULL,
+    amount_ms       INTEGER NOT NULL,
+    balance_after_ms INTEGER NOT NULL,        -- 充值后可用余额
+    created_at      REAL NOT NULL
+);
+-- 每通预付费接待：预留上限固定不变，结算后记录实际用量与退回时长。
+CREATE TABLE IF NOT EXISTS prepaid_receptions(
+    reception_id    TEXT PRIMARY KEY,
+    account_id      TEXT NOT NULL,
+    request_id      TEXT NOT NULL,
+    caller_phone    TEXT NOT NULL,
+    consultant_id   TEXT NOT NULL,
+    limit_ms        INTEGER NOT NULL,
+    state           TEXT NOT NULL,            -- ACTIVE / ENDED
+    settlement_state TEXT NOT NULL,           -- PENDING / SETTLED / HELD
+    used_ms         INTEGER,                  -- 结算后的实际用量
+    returned_ms     INTEGER,                  -- 结算后退回的时长
+    sim_state       TEXT,                     -- 模拟器最后确认的计费状态
+    end_reason      TEXT,
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prepaid_receptions_state
+    ON prepaid_receptions(state, settlement_state);
 """
 
 
@@ -520,3 +568,211 @@ class ControllerStore:
                 " LIMIT 1", (leg_id, signal))
         ).fetchone()
         return row is not None
+
+    # ---------- 预付费账户 / 请求幂等 / 接待 ----------
+    async def get_prepaid_account(
+        self, account_id: str
+    ) -> dict[str, Any] | None:
+        row = await (
+            await self.conn.execute(
+                "SELECT * FROM prepaid_accounts WHERE account_id=?",
+                (account_id,))
+        ).fetchone()
+        return dict(row) if row else None
+
+    async def insert_prepaid_account(
+        self, account_id: str, now: float
+    ) -> None:
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO prepaid_accounts(account_id,balance_ms,"
+            "reserved_ms,created_at,updated_at) VALUES(?,0,0,?,?)",
+            (account_id, now, now),
+        )
+        await self.conn.commit()
+
+    async def credit_prepaid_account(
+        self, account_id: str, amount_ms: int, now: float
+    ) -> dict[str, Any]:
+        """充值：只增加可用余额，不改变任何已受理接待的预留上限。"""
+        await self.conn.execute(
+            "UPDATE prepaid_accounts SET balance_ms=balance_ms+?, updated_at=?"
+            " WHERE account_id=?", (amount_ms, now, account_id))
+        await self.conn.commit()
+        return await self.get_prepaid_account(account_id)
+
+    async def get_prepaid_request(
+        self, account_id: str, request_id: str
+    ) -> dict[str, Any] | None:
+        row = await (
+            await self.conn.execute(
+                "SELECT * FROM prepaid_requests WHERE account_id=?"
+                " AND request_id=?", (account_id, request_id))
+        ).fetchone()
+        return dict(row) if row else None
+
+    async def insert_prepaid_request(self, req: dict[str, Any]) -> None:
+        await self.conn.execute(
+            "INSERT INTO prepaid_requests(account_id,request_id,kind,"
+            "fingerprint,topup_id,reception_id,created_at)"
+            " VALUES(:account_id,:request_id,:kind,:fingerprint,:topup_id,"
+            ":reception_id,:created_at)", req)
+        await self.conn.commit()
+
+    async def insert_prepaid_topup(self, topup: dict[str, Any]) -> None:
+        await self.conn.execute(
+            "INSERT INTO prepaid_topups(topup_id,account_id,request_id,"
+            "amount_ms,balance_after_ms,created_at)"
+            " VALUES(:topup_id,:account_id,:request_id,:amount_ms,"
+            ":balance_after_ms,:created_at)", topup)
+        await self.conn.commit()
+
+    async def get_prepaid_topup(self, topup_id: str) -> dict[str, Any] | None:
+        row = await (
+            await self.conn.execute(
+                "SELECT * FROM prepaid_topups WHERE topup_id=?", (topup_id,))
+        ).fetchone()
+        return dict(row) if row else None
+
+    async def insert_prepaid_reception(self, rec: dict[str, Any]) -> None:
+        await self.conn.execute(
+            "INSERT INTO prepaid_receptions(reception_id,account_id,request_id,"
+            "caller_phone,consultant_id,limit_ms,state,settlement_state,"
+            "used_ms,returned_ms,sim_state,end_reason,created_at,updated_at)"
+            " VALUES(:reception_id,:account_id,:request_id,:caller_phone,"
+            ":consultant_id,:limit_ms,:state,:settlement_state,:used_ms,"
+            ":returned_ms,:sim_state,:end_reason,:created_at,:updated_at)", rec)
+        await self.conn.commit()
+
+    async def get_prepaid_reception(
+        self, reception_id: str
+    ) -> dict[str, Any] | None:
+        row = await (
+            await self.conn.execute(
+                "SELECT * FROM prepaid_receptions WHERE reception_id=?",
+                (reception_id,))
+        ).fetchone()
+        return dict(row) if row else None
+
+    async def list_prepaid_receptions(
+        self, account_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        if account_id:
+            rows = await self.conn.execute(
+                "SELECT * FROM prepaid_receptions WHERE account_id=?"
+                " ORDER BY created_at", (account_id,))
+        else:
+            rows = await self.conn.execute(
+                "SELECT * FROM prepaid_receptions ORDER BY created_at")
+        return [dict(r) async for r in rows]
+
+    async def update_prepaid_reception(
+        self, reception_id: str, fields: dict[str, Any], now: float
+    ) -> None:
+        fields = {**fields, "updated_at": now}
+        sets = ", ".join(f"{k}=:{k}" for k in fields)
+        fields["reception_id"] = reception_id
+        await self.conn.execute(
+            f"UPDATE prepaid_receptions SET {sets} WHERE reception_id=:reception_id",
+            fields)
+        await self.conn.commit()
+
+    async def prepaid_admission(
+        self, *, account_id: str, amount_ms: int,
+        reception_row: dict[str, Any], prepaid_row: dict[str, Any],
+        request_row: dict[str, Any], consultant_id: str,
+        legs: list[tuple[str, str, str | None]], now: float,
+    ) -> bool:
+        """受理事务：预留余额、落主接待/预付费接待/请求幂等/腿身份、
+        占席，全部成功或全部不生效。
+
+        预留用条件 UPDATE 完成——只有「当前可用余额 >= 本次上限」才能
+        扣减成功；失败时不留任何行、不产生任何电话腿。
+        """
+        cur = await self.conn.execute(
+            "UPDATE prepaid_accounts SET balance_ms=balance_ms-?,"
+            " reserved_ms=reserved_ms+?, updated_at=?"
+            " WHERE account_id=? AND balance_ms>=?",
+            (amount_ms, amount_ms, now, account_id, amount_ms))
+        if cur.rowcount != 1:
+            await self.conn.rollback()
+            return False
+        await self.conn.execute(
+            "INSERT INTO receptions(id,state,stage,caller_phone,caller_leg_id,"
+            "original_leg_id,successor_leg_id,primary_bridge_id,consult_bridge_id,"
+            "original_consultant,successor_consultant,end_reason,created_at,updated_at)"
+            " VALUES(:id,:state,:stage,:caller_phone,:caller_leg_id,"
+            ":original_leg_id,:successor_leg_id,:primary_bridge_id,"
+            ":consult_bridge_id,:original_consultant,:successor_consultant,"
+            ":end_reason,:created_at,:updated_at)", reception_row)
+        await self.conn.execute(
+            "INSERT INTO prepaid_receptions(reception_id,account_id,request_id,"
+            "caller_phone,consultant_id,limit_ms,state,settlement_state,"
+            "used_ms,returned_ms,sim_state,end_reason,created_at,updated_at)"
+            " VALUES(:reception_id,:account_id,:request_id,:caller_phone,"
+            ":consultant_id,:limit_ms,:state,:settlement_state,:used_ms,"
+            ":returned_ms,:sim_state,:end_reason,:created_at,:updated_at)",
+            prepaid_row)
+        await self.conn.execute(
+            "INSERT INTO prepaid_requests(account_id,request_id,kind,"
+            "fingerprint,topup_id,reception_id,created_at)"
+            " VALUES(:account_id,:request_id,:kind,:fingerprint,:topup_id,"
+            ":reception_id,:created_at)", request_row)
+        for leg_id, role, consultant in legs:
+            await self.conn.execute(
+                "INSERT INTO reception_legs(reception_id,leg_id,role,"
+                "consultant_id,created_at) VALUES(?,?,?,?,?)",
+                (reception_row["id"], leg_id, role, consultant, now))
+        await self.conn.execute(
+            "UPDATE consultants SET status='BUSY', reception_id=?, updated_at=?"
+            " WHERE consultant_id=?", (reception_row["id"], now, consultant_id))
+        await self.conn.commit()
+        return True
+
+    async def prepaid_abort_admission(
+        self, *, reception_id: str, account_id: str, request_id: str,
+        reserved_ms: int, consultant_id: str, now: float,
+    ) -> None:
+        """受理在模拟器登记阶段明确失败：释放预留、删除本接待全部痕迹、
+        归还席位。此路径下尚未创建任何电话腿。"""
+        await self.conn.execute(
+            "UPDATE prepaid_accounts SET balance_ms=balance_ms+?,"
+            " reserved_ms=MAX(reserved_ms-?,0), updated_at=?"
+            " WHERE account_id=?",
+            (reserved_ms, reserved_ms, now, account_id))
+        await self.conn.execute(
+            "DELETE FROM reception_legs WHERE reception_id=?", (reception_id,))
+        await self.conn.execute(
+            "DELETE FROM prepaid_receptions WHERE reception_id=?",
+            (reception_id,))
+        await self.conn.execute(
+            "DELETE FROM prepaid_requests WHERE account_id=? AND request_id=?",
+            (account_id, request_id))
+        await self.conn.execute(
+            "DELETE FROM receptions WHERE id=?", (reception_id,))
+        await self.conn.execute(
+            "UPDATE consultants SET status='FREE', reception_id=NULL,"
+            " updated_at=? WHERE consultant_id=? AND reception_id=?",
+            (now, consultant_id, reception_id))
+        await self.conn.commit()
+
+    async def prepaid_settlement(
+        self, *, reception_id: str, account_id: str, reserved_ms: int,
+        returned_ms: int, used_ms: int, sim_state: str, end_reason: str,
+        now: float,
+    ) -> bool:
+        """结算事务：条件把 settlement_state 置 SETTLED 并释放预留、
+        退回未用时长。返回 False 表示已结算过（绝不重复扣费/退款）。"""
+        cur = await self.conn.execute(
+            "UPDATE prepaid_receptions SET settlement_state='SETTLED',"
+            " used_ms=?, returned_ms=?, sim_state=?, end_reason=?, updated_at=?"
+            " WHERE reception_id=? AND settlement_state!='SETTLED'",
+            (used_ms, returned_ms, sim_state, end_reason, now, reception_id))
+        if cur.rowcount != 1:
+            await self.conn.rollback()
+            return False
+        await self.conn.execute(
+            "UPDATE prepaid_accounts SET reserved_ms=MAX(reserved_ms-?,0),"
+            " balance_ms=balance_ms+?, updated_at=? WHERE account_id=?",
+            (reserved_ms, returned_ms, now, account_id))
+        await self.conn.commit()
+        return True
