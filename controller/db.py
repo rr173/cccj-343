@@ -51,6 +51,47 @@ CREATE TABLE IF NOT EXISTS processed_events(
     payload      TEXT NOT NULL,
     received_at  REAL NOT NULL
 );
+-- 接待内每条腿的角色与对应顾问身份（含转接前的原顾问），
+-- 用于把片段说话腿稳定地归到来电人或当时的接待顾问。
+CREATE TABLE IF NOT EXISTS reception_legs(
+    reception_id  TEXT NOT NULL,
+    leg_id        TEXT NOT NULL,
+    role          TEXT NOT NULL,             -- caller / consultant
+    consultant_id TEXT,                       -- role=consultant 时的顾问编号
+    created_at    REAL NOT NULL,
+    PRIMARY KEY (reception_id, leg_id)
+);
+-- 录制授权轮次：同一接待至多一轮在录（GRANTED 且未撤回）。
+CREATE TABLE IF NOT EXISTS recording_consents(
+    consent_id    TEXT PRIMARY KEY,
+    reception_id  TEXT NOT NULL,
+    state         TEXT NOT NULL,             -- GRANTED / WITHDRAWN
+    granted_at    REAL NOT NULL,
+    withdrawn_at  REAL,
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_consents_reception
+    ON recording_consents(reception_id, granted_at);
+-- 媒体片段台账：以模拟器事件号去重，(接待,片段号) 首次写入不可变。
+CREATE TABLE IF NOT EXISTS media_fragments(
+    event_id      TEXT PRIMARY KEY,          -- 模拟器 media.fragment 事件号
+    reception_id  TEXT NOT NULL,
+    seq           INTEGER NOT NULL,
+    leg_id        TEXT NOT NULL,
+    speaker_role  TEXT NOT NULL,             -- caller / consultant
+    consultant_id TEXT,                      -- 说话顾问（role=consultant 时）
+    text          TEXT NOT NULL,
+    sim_received_at REAL NOT NULL,           -- 模拟器接收时刻（音路判定时点）
+    ingested_at   REAL NOT NULL,             -- 控制器入账时刻
+    eligible      INTEGER NOT NULL,          -- 模拟器按当时音路给出的结论
+    reason        TEXT NOT NULL,
+    evidence      TEXT NOT NULL,             -- JSON
+    consent_id    TEXT,                      -- 入账时落入的授权轮次（可空）
+    UNIQUE (reception_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_fragments_reception
+    ON media_fragments(reception_id, sim_received_at);
 CREATE TABLE IF NOT EXISTS kv(
     k TEXT PRIMARY KEY,
     v TEXT NOT NULL
@@ -214,6 +255,129 @@ class ControllerStore:
             (event_id, json.dumps(payload, sort_keys=True), now),
         )
         await self.conn.commit()
+
+    # ---------- 接待腿/顾问身份历史 ----------
+    async def upsert_reception_leg(
+        self, reception_id: str, leg_id: str, role: str,
+        consultant_id: str | None, now: float,
+    ) -> None:
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO reception_legs(reception_id,leg_id,role,"
+            "consultant_id,created_at) VALUES(?,?,?,?,?)",
+            (reception_id, leg_id, role, consultant_id, now),
+        )
+        await self.conn.commit()
+
+    async def get_reception_leg(
+        self, reception_id: str, leg_id: str
+    ) -> dict[str, Any] | None:
+        row = await (
+            await self.conn.execute(
+                "SELECT * FROM reception_legs WHERE reception_id=? AND leg_id=?",
+                (reception_id, leg_id),
+            )
+        ).fetchone()
+        return dict(row) if row else None
+
+    # ---------- 录制授权轮次 ----------
+    async def insert_consent(self, consent: dict[str, Any]) -> None:
+        await self.conn.execute(
+            "INSERT INTO recording_consents(consent_id,reception_id,state,"
+            "granted_at,withdrawn_at,created_at,updated_at)"
+            " VALUES(:consent_id,:reception_id,:state,:granted_at,"
+            ":withdrawn_at,:created_at,:updated_at)",
+            consent,
+        )
+        await self.conn.commit()
+
+    async def get_consent(self, consent_id: str) -> dict[str, Any] | None:
+        row = await (
+            await self.conn.execute(
+                "SELECT * FROM recording_consents WHERE consent_id=?",
+                (consent_id,),
+            )
+        ).fetchone()
+        return dict(row) if row else None
+
+    async def active_consent(self, reception_id: str) -> dict[str, Any] | None:
+        row = await (
+            await self.conn.execute(
+                "SELECT * FROM recording_consents WHERE reception_id=?"
+                " AND state='GRANTED' ORDER BY granted_at DESC LIMIT 1",
+                (reception_id,),
+            )
+        ).fetchone()
+        return dict(row) if row else None
+
+    async def list_consents(self, reception_id: str) -> list[dict[str, Any]]:
+        rows = await self.conn.execute(
+            "SELECT * FROM recording_consents WHERE reception_id=?"
+            " ORDER BY granted_at", (reception_id,))
+        return [dict(r) async for r in rows]
+
+    async def withdraw_consent(
+        self, consent_id: str, now: float
+    ) -> None:
+        await self.conn.execute(
+            "UPDATE recording_consents SET state='WITHDRAWN',"
+            " withdrawn_at=?, updated_at=? WHERE consent_id=?",
+            (now, now, consent_id),
+        )
+        await self.conn.commit()
+
+    # ---------- 媒体片段 ----------
+    async def get_fragment_by_event(
+        self, event_id: str
+    ) -> dict[str, Any] | None:
+        row = await (
+            await self.conn.execute(
+                "SELECT * FROM media_fragments WHERE event_id=?", (event_id,)
+            )
+        ).fetchone()
+        return dict(row) if row else None
+
+    async def get_fragment_by_seq(
+        self, reception_id: str, seq: int
+    ) -> dict[str, Any] | None:
+        row = await (
+            await self.conn.execute(
+                "SELECT * FROM media_fragments WHERE reception_id=? AND seq=?",
+                (reception_id, seq),
+            )
+        ).fetchone()
+        return dict(row) if row else None
+
+    async def insert_fragment(self, frag: dict[str, Any]) -> None:
+        await self.conn.execute(
+            "INSERT INTO media_fragments(event_id,reception_id,seq,leg_id,"
+            "speaker_role,consultant_id,text,sim_received_at,ingested_at,"
+            "eligible,reason,evidence,consent_id)"
+            " VALUES(:event_id,:reception_id,:seq,:leg_id,:speaker_role,"
+            ":consultant_id,:text,:sim_received_at,:ingested_at,:eligible,"
+            ":reason,:evidence,:consent_id)",
+            frag,
+        )
+        await self.conn.commit()
+
+    async def list_fragments(self, reception_id: str) -> list[dict[str, Any]]:
+        rows = await self.conn.execute(
+            "SELECT * FROM media_fragments WHERE reception_id=?"
+            " ORDER BY sim_received_at, rowid", (reception_id,))
+        out = []
+        for r in [dict(x) async for x in rows]:
+            r["eligible"] = bool(r["eligible"])
+            r["evidence"] = json.loads(r["evidence"])
+            out.append(r)
+        return out
+
+    async def count_fragments(self, reception_id: str) -> int:
+        row = await (
+            await self.conn.execute(
+                "SELECT COUNT(*) c FROM media_fragments WHERE reception_id=?",
+                (reception_id,),
+            )
+        ).fetchone()
+        return row["c"]
 
     async def kv_get(self, k: str) -> str | None:
         row = await (

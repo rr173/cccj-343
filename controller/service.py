@@ -23,7 +23,7 @@ from typing import Any
 from simulator.client import SimClient
 
 from .db import ControllerStore
-from .ids import command_id, reception_id
+from .ids import command_id, consent_id, reception_id
 
 
 def now() -> float:
@@ -262,6 +262,12 @@ class CallControlService:
                 "successor_consultant": None, "end_reason": None,
                 "created_at": ts, "updated_at": ts,
             })
+            # 记录腿身份历史：片段说话腿据此归到来电人或具体顾问，
+            # 暖转接后原顾问腿的身份也不会丢失。
+            await self.store.upsert_reception_leg(
+                rid, caller_leg, "caller", None, ts)
+            await self.store.upsert_reception_leg(
+                rid, orig_leg, "consultant", consultant_id, ts)
             await self.store.set_consultant(consultant_id, "BUSY", rid, ts)
             await self._converge_by_id(rid)
             out = await self.store.get_reception(rid)
@@ -296,6 +302,10 @@ class CallControlService:
             await self._issue(reception_id_, "create-successor", "create_leg",
                               {"leg_id": succ_leg, "leg_type": "consultant"})
             ts = now()
+            # 接任腿的顾问身份在创建时即固定，交接完成后片段仍能正确归属
+            await self.store.upsert_reception_leg(
+                reception_id_, succ_leg, "consultant",
+                successor_consultant, ts)
             # 接任顾问立即被占住，但此时还没接通、不能私下咨询
             await self.store.set_consultant(successor_consultant, "BUSY",
                                             reception_id_, ts)
@@ -407,10 +417,18 @@ class CallControlService:
         不能在 webhook 调用链里同步对账——模拟器的事件投递任务正等待本
         接口返回，而对账又要回调模拟器拉快照，单事件循环内会形成请求嵌套
         死锁。去重后把收敛丢给后台任务（与周期性 reconciler 同一把锁串行）。
+
+        media.fragment 事件携带接收时刻已判定好的音路资格，入账是纯本地
+        SQLite 操作，在锁内同步完成即可（不回调模拟器，不会死锁），保证
+        同一事件循环内按回报顺序入账。
         """
         event_id = payload.get("event_id")
         if not event_id:
             raise Conflict("事件缺少 event_id")
+        if payload.get("event_type") == "media.fragment":
+            # 片段入账自带事件号去重，无需再占 processed_events
+            await self.ingest_fragment_event(payload)
+            return {"event_id": event_id, "duplicate": "false"}
         async with self.lock:
             seen = await self.store.event_seen(event_id)
             if not seen:
@@ -780,6 +798,256 @@ class CallControlService:
             else:
                 await self._terminate(rec, index,
                                       "original_consultant_disconnected")
+
+    # ==================================================================
+    # 录制授权（来电默认未授权）
+    # ==================================================================
+    async def grant_recording_consent(self, rid: str) -> dict[str, Any]:
+        """来电人为本次接待开启一轮录制授权。
+
+        * 接待必须仍在通话中：结束后不能再授权（但仍可撤回）；
+        * 同一接待至多一轮在录：已有 GRANTED 轮次时重复授权只返回原编号，
+          要开启下一轮必须先撤回当前轮；
+        * 授权在接口确认后立即生效，之后新接收的片段必须落入本轮范围。
+        """
+        async with self.lock:
+            rec = await self.store.get_reception(rid)
+            if rec is None:
+                raise NotFound(f"接待 {rid} 不存在")
+            if rec["state"] != "ACTIVE":
+                raise Conflict(
+                    f"接待 {rid} 已结束，不能再开启录制授权；"
+                    "已有授权仍可按编号撤回")
+            existing = await self.store.active_consent(rid)
+            if existing is not None:
+                # 幂等：重复提交同一授权操作只返回原编号
+                return self._consent_view(existing, replayed=True)
+            ts = now()
+            cid = consent_id()
+            await self.store.insert_consent({
+                "consent_id": cid, "reception_id": rid, "state": "GRANTED",
+                "granted_at": ts, "withdrawn_at": None,
+                "created_at": ts, "updated_at": ts,
+            })
+            return self._consent_view(
+                await self.store.get_consent(cid), replayed=False)
+
+    async def withdraw_recording_consent(
+        self, rid: str, cid: str
+    ) -> dict[str, Any]:
+        """按授权编号撤回；撤回立即让该编号下整个录制范围退出质检回放，
+        包括已经入账的片段。接待结束后仍可撤回。"""
+        async with self.lock:
+            rec = await self.store.get_reception(rid)
+            if rec is None:
+                raise NotFound(f"接待 {rid} 不存在")
+            consent = await self.store.get_consent(cid)
+            if consent is None or consent["reception_id"] != rid:
+                raise NotFound(
+                    f"接待 {rid} 下不存在授权编号 {cid}")
+            if consent["state"] == "WITHDRAWN":
+                # 幂等：重复撤回返回同一结果，绝不复活旧内容
+                return self._consent_view(consent, replayed=True)
+            await self.store.withdraw_consent(cid, now())
+            return self._consent_view(
+                await self.store.get_consent(cid), replayed=False)
+
+    async def list_consents(self, rid: str) -> list[dict[str, Any]]:
+        async with self.lock:
+            rec = await self.store.get_reception(rid)
+            if rec is None:
+                raise NotFound(f"接待 {rid} 不存在")
+            return [self._consent_view(c)
+                    for c in await self.store.list_consents(rid)]
+
+    # ==================================================================
+    # 媒体片段入账（模拟器 media.fragment 事件）
+    # ==================================================================
+    async def ingest_fragment_event(self, payload: dict[str, Any]) -> None:
+        """消费模拟器的 media.fragment 回报。
+
+        关键规则：
+        * 事件号去重 + (接待,片段号) 首次写入不可变：重放/重试不重复计入、
+          不改变第一次的归属；同号不同内容直接拒绝入账；
+        * 资格结论采用模拟器在**接收当时**按真实音路写下的结果，
+          绝不用入账时刻或回放时刻的桥状态重新判定；
+        * 授权轮次按「授权生效 <= 模拟器接收时刻 < 撤回时刻」匹配，
+          因此授权接口确认之后新接收的片段一定看得到本次决定。
+        """
+        async with self.lock:
+            event_id = payload.get("event_id")
+            data = payload.get("data") or {}
+            rid = data.get("reception_id")
+            seq = data.get("seq")
+            if not event_id or not rid or seq is None or \
+                    "leg_id" not in data or "text" not in data:
+                # 畸形事件：无法入账，不回 5xx 触发模拟器无限重投
+                return
+            if await self.store.get_fragment_by_event(event_id) is not None:
+                return  # 同事件号重放：首次归属保持不变
+            rec = await self.store.get_reception(rid)
+            if rec is None:
+                # 不认识的接待：不回 5xx 让模拟器无限重投，忽略即可
+                return
+            prior = await self.store.get_fragment_by_seq(rid, seq)
+            if prior is not None:
+                # 同号不同内容：模拟器侧已 409 拦截，这里做防御性兜底——
+                # 不插入、不覆盖首条，也不回 5xx 让模拟器无限重投
+                if prior["text"] != data.get("text") or \
+                        prior["leg_id"] != data.get("leg_id"):
+                    return
+                return  # 同内容不同事件号：不重复计入
+            leg_id = data["leg_id"]
+            leg_info = await self.store.get_reception_leg(rid, leg_id)
+            if leg_info is None:
+                # 说话腿不属于该接待：按音路不合格处理，仅留痕不入质检
+                speaker_role, consultant = "unknown", None
+            else:
+                speaker_role = leg_info["role"]
+                consultant = leg_info["consultant_id"]
+            sim_received_at = float(data["received_at"])
+            consent = await self._consent_effective_at(rid, sim_received_at)
+            ts = now()
+            await self.store.insert_fragment({
+                "event_id": event_id,
+                "reception_id": rid,
+                "seq": seq,
+                "leg_id": leg_id,
+                "speaker_role": speaker_role,
+                "consultant_id": consultant,
+                "text": data["text"],
+                "sim_received_at": sim_received_at,
+                "ingested_at": ts,
+                "eligible": 1 if data.get("eligible") else 0,
+                "reason": data.get("reason") or "unknown",
+                "evidence": json.dumps(data.get("evidence") or {},
+                                       sort_keys=True),
+                "consent_id": consent["consent_id"] if consent else None,
+            })
+
+    async def _consent_effective_at(
+        self, rid: str, at: float
+    ) -> dict[str, Any] | None:
+        """返回在给定时刻（片段被模拟器接收的时刻）实际生效的授权轮次。
+
+        生效区间为 [granted_at, withdrawn_at)：撤回时刻起该轮立即失效；
+        撤回后重新授权产生的新轮次互不影响，旧轮撤回不影响新一轮。
+        """
+        for c in await self.store.list_consents(rid):
+            if c["granted_at"] > at:
+                continue
+            if c["withdrawn_at"] is not None and c["withdrawn_at"] <= at:
+                continue
+            return c
+        return None
+
+    # ==================================================================
+    # 质检回放
+    # ==================================================================
+    async def qa_replay(self, rid: str) -> dict[str, Any]:
+        """按接待编号组装质检回放。
+
+        只返回同时满足以下条件的片段：
+        1. 模拟器接收当时音路合格（来电腿 + 一条顾问腿、唯一两人桥）；
+        2. 接收时刻处于某轮授权生效区间内，且该轮**当前仍未撤回**。
+        未授权片段、等待/私聊片段、已撤回轮次下的片段一律取不到；
+        查询时实时计算，撤回成功后的新请求立刻反映撤回结果，
+        服务重启、旧回报重放、同号重试都不会让旧内容重新出现。
+        顺序按模拟器接收顺序（sim_received_at, rowid）。
+        """
+        async with self.lock:
+            rec = await self.store.get_reception(rid)
+            if rec is None:
+                raise NotFound(f"接待 {rid} 不存在")
+            fragments = await self.store.list_fragments(rid)
+            total = len(fragments)
+            if total == 0:
+                # 功能上线前没有媒体记录的历史接待：明确显示无可用记录
+                return {
+                    "reception_id": rid,
+                    "state": rec["state"],
+                    "record_available": False,
+                    "reason": "no_media_record",
+                    "message": "该接待没有任何媒体片段记录，无可用质检回放",
+                    "consents": [self._consent_view(c)
+                                 for c in await self.store.list_consents(rid)],
+                    "fragments": [],
+                    "counts": {"received": 0, "eligible": 0,
+                               "visible": 0, "withheld": 0},
+                }
+            active = {
+                c["consent_id"]
+                for c in await self.store.list_consents(rid)
+                if c["state"] == "GRANTED"
+            }
+            visible, eligible_total = [], 0
+            for f in fragments:
+                is_eligible = bool(f["eligible"])
+                if is_eligible:
+                    eligible_total += 1
+                if is_eligible and f["consent_id"] and \
+                        f["consent_id"] in active:
+                    visible.append(self._fragment_view(f))
+            if visible:
+                reason, message = "ok", "质检回放可用"
+            elif active:
+                # 还有在录轮次，但没有落入授权范围的合格片段
+                # （未授权片段、等待/私聊片段等）
+                reason, message = (
+                    "no_authorized_eligible_fragment",
+                    "该接待没有处于授权范围内的合格片段，无可用质检回放")
+            else:
+                # 不存在任何在录轮次：从未授权，或授权已全部撤回
+                ever_granted = any(
+                    c["state"] == "WITHDRAWN"
+                    for c in await self.store.list_consents(rid))
+                if ever_granted:
+                    reason, message = (
+                        "all_withdrawn",
+                        "该接待的录制授权已全部撤回，无可用质检回放")
+                else:
+                    reason, message = (
+                        "not_authorized",
+                        "来电人从未授权录制，无可用质检回放")
+            return {
+                "reception_id": rid,
+                "state": rec["state"],
+                "record_available": bool(visible),
+                "reason": reason,
+                "message": message,
+                "consents": [self._consent_view(c)
+                             for c in await self.store.list_consents(rid)],
+                "fragments": visible,
+                "counts": {
+                    "received": total,
+                    "eligible": eligible_total,
+                    "visible": len(visible),
+                    "withheld": total - len(visible),
+                },
+            }
+
+    def _consent_view(self, c: dict[str, Any], replayed: bool = False) -> dict[str, Any]:
+        return {
+            "consent_id": c["consent_id"],
+            "reception_id": c["reception_id"],
+            "state": c["state"],
+            "granted_at": c["granted_at"],
+            "withdrawn_at": c["withdrawn_at"],
+            "replayed": replayed,
+        }
+
+    def _fragment_view(self, f: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "seq": f["seq"],
+            "speaker": {
+                "role": f["speaker_role"],
+                "leg_id": f["leg_id"],
+                "consultant_id": f["consultant_id"],
+            },
+            "text": f["text"],
+            "sim_received_at": f["sim_received_at"],
+            "consent_id": f["consent_id"],
+        }
 
     # ==================================================================
     # 组装对外视图

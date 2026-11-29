@@ -34,6 +34,10 @@ class SimError(Exception):
     """模拟器明确失败（命令记录为 FAILED）。"""
 
 
+class FragmentConflict(SimError):
+    """媒体片段冲突：同号重送内容不一致（HTTP 409）。"""
+
+
 class SimService:
     def __init__(self, store: Store, event_transport: Any = None):
         self.store = store
@@ -73,6 +77,46 @@ class SimService:
         """电话系统当前真实状态——所有业务判断的唯一事实来源。"""
         async with self.lock:
             return await self._snapshot_locked()
+
+    # ================================================================
+    # 媒体片段（短文本代替音频）
+    # ================================================================
+    async def receive_fragment(
+        self, reception_id: str, seq: int, leg_id: str, text: str
+    ) -> tuple[dict[str, Any], bool]:
+        """接收一个媒体片段，并按**接收当时**的真实音路判定回放资格。
+
+        幂等键是 (reception_id, seq)：
+        * 同号同内容重送 -> 原样返回首次记录（replayed=True），不重复计入、
+          不重新判定、不改变第一次的归属；
+        * 同号不同内容 -> FragmentConflict，拒绝接收；
+        * 新号 -> 在同一把锁内读取当时的腿/桥接拓扑并给出资格结论后落库，
+          再入 media.fragment 事件队列回报控制器。
+        资格结论一旦写下就不可变——之后拓扑如何变化（送达控制器的时间、
+        回放时的桥状态）都不能替代接收当时的判定。
+        """
+        async with self.lock:
+            return await self._receive_fragment_locked(
+                reception_id, seq, leg_id, text)
+
+    async def list_fragments(
+        self, reception_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        async with self.lock:
+            conn = self.store.conn
+            if reception_id:
+                rows = await conn.execute(
+                    "SELECT * FROM media_fragments WHERE reception_id=?"
+                    " ORDER BY rowid", (reception_id,))
+            else:
+                rows = await conn.execute(
+                    "SELECT * FROM media_fragments ORDER BY rowid")
+            out = []
+            for r in [dict(x) async for x in rows]:
+                r["eligible"] = bool(r["eligible"])
+                r["evidence"] = json.loads(r["evidence"])
+                out.append(r)
+            return out
 
     # ================================================================
     # 持锁内部实现
@@ -223,6 +267,185 @@ class SimService:
             "pending_commands": pending,
             "timestamp": now(),
         }
+
+    # ================================================================
+    # 媒体片段持锁实现
+    # ================================================================
+    async def _receive_fragment_locked(
+        self, reception_id: str, seq: int, leg_id: str, text: str
+    ) -> tuple[dict[str, Any], bool]:
+        conn = self.store.conn
+        row = await (
+            await conn.execute(
+                "SELECT * FROM media_fragments WHERE reception_id=? AND seq=?",
+                (reception_id, seq),
+            )
+        ).fetchone()
+        if row is not None:
+            first = dict(row)
+            if first["text"] != text or first["leg_id"] != leg_id:
+                # 不同内容（或不同说话腿）复用同一编号：拒绝，绝不覆盖首条
+                raise FragmentConflict(
+                    f"片段编号 {seq} 已用于接待 {reception_id} 的另一条内容，"
+                    "同一片段编号不允许复用"
+                )
+            first["eligible"] = bool(first["eligible"])
+            first["evidence"] = json.loads(first["evidence"])
+            return first, True
+
+        if not leg_id.startswith(f"leg-{reception_id}-"):
+            raise SimError(
+                f"说话腿 {leg_id} 不属于接待 {reception_id}，无法挂接该片段"
+            )
+        leg_row = await (
+            await self.store.conn.execute(
+                "SELECT * FROM legs WHERE leg_id=?", (leg_id,))
+        ).fetchone()
+        if leg_row is None:
+            raise SimError(f"说话腿 {leg_id} 不存在")
+        ts = now()
+        eligible, reason, evidence = await self._evaluate_audio_path_locked(
+            leg_id, ts)
+        event_id = f"evt-frag-{uuid.uuid4().hex[:12]}"
+        await conn.execute(
+            "INSERT INTO media_fragments(reception_id,seq,leg_id,text,"
+            "received_at,eligible,reason,evidence,event_id)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (reception_id, seq, leg_id, text, ts,
+             1 if eligible else 0, reason,
+             json.dumps(evidence, sort_keys=True), event_id),
+        )
+        await conn.commit()
+        # 回报事件：携带接收时刻证据与资格结论，由控制器按接收顺序消费
+        await self._enqueue_fragment_event_locked(
+            event_id, reception_id, seq, leg_id, text, ts,
+            eligible, reason, evidence)
+        record = await (
+            await conn.execute(
+                "SELECT * FROM media_fragments WHERE reception_id=? AND seq=?",
+                (reception_id, seq),
+            )
+        ).fetchone()
+        out = dict(record)
+        out["eligible"] = bool(out["eligible"])
+        out["evidence"] = json.loads(out["evidence"])
+        return out, False
+
+    async def _evaluate_audio_path_locked(
+        self, leg_id: str, ts: float
+    ) -> tuple[bool, str, dict[str, Any]]:
+        """按当前（即片段接收当时）真实拓扑判定资格。
+
+        合格条件（全部满足）：
+        1. 说话腿存在且 ACTIVE（在线）；
+        2. 说话腿恰好在一座 ESTABLISHED 桥里——同时在多座桥视为音路不明确；
+        3. 该桥恰好只有两条成员腿，另一条是来电腿，且两条腿都在线；
+        4. 两条腿都不在任何其它桥里（音路唯一、只含这两条腿）。
+        """
+        conn = self.store.conn
+        leg_row = await (
+            await conn.execute("SELECT * FROM legs WHERE leg_id=?", (leg_id,))
+        ).fetchone()
+        member_rows = await conn.execute(
+            "SELECT b.bridge_id, b.state, m.leg_id FROM bridge_members m"
+            " JOIN bridges b ON b.bridge_id = m.bridge_id"
+            " WHERE m.leg_id=? ORDER BY b.bridge_id", (leg_id,))
+        memberships = [dict(r) async for r in member_rows]
+        active_memberships = [m for m in memberships
+                              if m["state"] == "ESTABLISHED"]
+
+        def evidence(extra: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "at": ts,
+                "speaking_leg": leg_id,
+                "leg_state": leg_row["state"] if leg_row else None,
+                "established_bridges_of_speaker": sorted(
+                    {m["bridge_id"] for m in active_memberships}),
+                **extra,
+            }
+
+        if leg_row is None:
+            return False, "speaking_leg_unknown", evidence({})
+        if leg_row["state"] != "ACTIVE":
+            return False, f"speaking_leg_{leg_row['state'].lower()}", evidence({})
+        if len(active_memberships) == 0:
+            return False, "speaking_leg_not_bridged", evidence({})
+        if len(active_memberships) > 1:
+            # 说话腿同时在多座桥：音路不明确
+            return False, "speaking_leg_in_multiple_bridges", evidence({})
+
+        bridge_id = active_memberships[0]["bridge_id"]
+        member_rows = await conn.execute(
+            "SELECT l.leg_id, l.leg_type, l.state FROM bridge_members m"
+            " JOIN legs l ON l.leg_id = m.leg_id"
+            " WHERE m.bridge_id=? ORDER BY l.leg_id", (bridge_id,))
+        members = [dict(r) async for r in member_rows]
+        other_legs = [m for m in members if m["leg_id"] != leg_id]
+        ev = evidence({"bridge_id": bridge_id,
+                       "bridge_members": [m["leg_id"] for m in members]})
+
+        if len(members) != 2 or len(other_legs) != 1:
+            return False, "bridge_not_exactly_two_legs", ev
+        other = other_legs[0]
+        # 两人桥：一条来电腿 + 一条顾问腿，谁在说话都可以
+        pair_types = {leg_row["leg_type"], other["leg_type"]}
+        if pair_types != {"caller", "consultant"}:
+            return False, "bridge_not_caller_consultant_pair", ev
+        if leg_row["state"] != "ACTIVE" or other["state"] != "ACTIVE":
+            return False, "leg_not_active", ev
+        # 任意一条腿同时还在别的 ESTABLISHED 桥里 -> 音路不明确
+        for lid in (leg_id, other["leg_id"]):
+            rows = await conn.execute(
+                "SELECT COUNT(*) c FROM bridge_members m JOIN bridges b"
+                " ON b.bridge_id=m.bridge_id WHERE m.leg_id=?"
+                " AND b.state='ESTABLISHED'", (lid,))
+            count = (await rows.fetchone())["c"]
+            if count != 1:
+                return False, "leg_in_another_bridge", ev
+        return True, "ok", ev
+
+    async def _enqueue_fragment_event_locked(
+        self, event_id: str, reception_id: str, seq: int, leg_id: str,
+        text: str, received_at: float, eligible: bool, reason: str,
+        evidence: dict[str, Any],
+    ) -> None:
+        """调用时已持锁。按 event_faults['media.fragment'] 决定投递方式，
+        与腿事件共用同一套故障注入（normal/duplicate/drop/delay）。"""
+        cfg = await self.store.get_config()
+        fault = (cfg.get("event_faults") or {}).get(
+            "media.fragment", "normal")
+        ts = now()
+        run_after = ts + cfg["event_delay_seconds"] if fault == "delay" else ts
+        data = {
+            "reception_id": reception_id,
+            "seq": seq,
+            "leg_id": leg_id,
+            "text": text,
+            "received_at": received_at,
+            "eligible": eligible,
+            "reason": reason,
+            "evidence": evidence,
+        }
+        await self.store.conn.execute(
+            "INSERT INTO events(event_id,event_type,leg_id,data,status,"
+            "attempts,run_after,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (event_id, "media.fragment", leg_id, json.dumps(data), "QUEUED",
+             0, run_after, ts),
+        )
+        if fault == "duplicate":
+            dup_id = f"evt-frag-{uuid.uuid4().hex[:12]}"
+            await self.store.conn.execute(
+                "INSERT INTO events(event_id,event_type,leg_id,data,status,"
+                "attempts,run_after,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (dup_id, "media.fragment", leg_id, json.dumps(data), "QUEUED",
+                 0, ts, ts),
+            )
+        elif fault == "drop":
+            await self.store.conn.execute(
+                "UPDATE events SET status='SKIPPED' WHERE event_id=?",
+                (event_id,),
+            )
+        await self.store.conn.commit()
 
     # ================================================================
     # 命令台账
@@ -487,6 +710,26 @@ class SimService:
                         (now() + 2.0, evt["event_id"]),
                     )
                     await self.store.conn.commit()
+
+    async def _deliver_event(self, url: str, payload: dict[str, Any]) -> bool:
+        """把事件 POST 到控制器 webhook。
+
+        测试中 event_transport 是进程内 ASGI transport（无真实端口）；
+        真实服务里为 None，走默认网络传输。任何传输/非 2xx 都视为投递失败，
+        由调用方把事件留待下个周期重试，绝不丢失。
+        """
+        try:
+            if self.event_transport is not None:
+                async with httpx.AsyncClient(
+                    transport=self.event_transport
+                ) as client:
+                    resp = await client.post(url, json=payload)
+            else:
+                async with httpx.AsyncClient(timeout=8.0) as client:
+                    resp = await client.post(url, json=payload)
+        except httpx.HTTPError:
+            return False
+        return resp.status_code == 200
 
     # ================================================================
     # 内部辅助（无锁）

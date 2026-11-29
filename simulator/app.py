@@ -19,7 +19,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from .service import SimError, SimService
+from .service import FragmentConflict, SimError, SimService
 from .store import DEFAULT_CONFIG, Store
 
 
@@ -27,6 +27,13 @@ class CommandIn(BaseModel):
     command_id: str
     type: str
     params: dict[str, Any] = Field(default_factory=dict)
+
+
+class FragmentIn(BaseModel):
+    reception_id: str = Field(..., description="片段所属接待编号")
+    seq: int = Field(..., ge=1, description="该接待内的片段编号，从 1 递增")
+    leg_id: str = Field(..., description="说话腿 ID（来电腿或顾问腿）")
+    text: str = Field(..., min_length=1, description="短文本片段，代替音频")
 
 
 class ConfigIn(BaseModel):
@@ -166,6 +173,29 @@ def create_app(db_path: str | None = None, event_transport: Any = None) -> FastA
         except SimError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         return {**evt, "data": _safe_json(evt["data"])}
+
+    # ---------------- 媒体片段（短文本代替音频） ----------------
+    @app.post("/media/fragments")
+    async def receive_fragment(body: FragmentIn):
+        """模拟器接收一个媒体片段。
+
+        在接收的同一时刻按真实腿/桥接拓扑给出回放资格结论并持久化；
+        (reception_id, seq) 为幂等键：同号同内容重放回原记录，
+        同号不同内容 409 拒绝。接收后以 media.fragment 事件回报控制器，
+        回报同样受 event_faults 故障注入约束。
+        """
+        try:
+            record, replayed = await svc.receive_fragment(
+                body.reception_id, body.seq, body.leg_id, body.text)
+        except FragmentConflict as exc:
+            raise HTTPException(status_code=409, detail={"message": str(exc)})
+        except SimError as exc:
+            raise HTTPException(status_code=422, detail={"message": str(exc)})
+        return {"replayed": replayed, "fragment": record}
+
+    @app.get("/media/fragments")
+    async def list_fragments(reception_id: str | None = None):
+        return await svc.list_fragments(reception_id)
 
     @app.post("/test/reset")
     async def test_reset():

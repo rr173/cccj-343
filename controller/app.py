@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import os
+import secrets
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
 from simulator.client import SimClient
@@ -42,6 +44,10 @@ class SimEventIn(BaseModel):
     occurred_at: float | None = None
 
 
+class WithdrawConsentIn(BaseModel):
+    consent_id: str = Field(..., description="要撤回的授权编号")
+
+
 def create_app(
     controller_db: str | None = None,
     sim_base_url: str | None = None,
@@ -76,6 +82,25 @@ def create_app(
         await app.state.store.close()
 
     svc: CallControlService = app.state.service
+
+    # ---------------- 质检凭证（本地演示用，可由环境变量配置） ----------------
+    qa_user = os.environ.get("QA_BASIC_USER", "qa")
+    qa_pass = os.environ.get("QA_BASIC_PASSWORD", "qa-password")
+    qa_security = HTTPBasic(realm="quality-inspection")
+
+    async def require_qa(
+        credentials: HTTPBasicCredentials = Depends(qa_security),
+    ) -> str:
+        ok_user = secrets.compare_digest(credentials.username, qa_user)
+        ok_pass = secrets.compare_digest(credentials.password, qa_pass)
+        if not (ok_user and ok_pass):
+            raise HTTPException(
+                status_code=401,
+                detail="质检凭证无效",
+                headers={"WWW-Authenticate":
+                         'Basic realm="quality-inspection"'},
+            )
+        return credentials.username
 
     # ---------------- 异常映射 ----------------
     @app.exception_handler(Conflict)
@@ -131,6 +156,31 @@ def create_app(
     @app.post("/receptions/{reception_id}/transfers/complete", status_code=202)
     async def complete_transfer(reception_id: str):
         return await svc.complete_transfer(reception_id)
+
+    # ---------------- 录制授权与撤回（来电人侧） ----------------
+    @app.post("/receptions/{reception_id}/recording/consent")
+    async def grant_consent(reception_id: str):
+        """来电人为本次接待授权录制；重复提交只返回原授权编号。"""
+        return await svc.grant_recording_consent(reception_id)
+
+    @app.post("/receptions/{reception_id}/recording/withdraw")
+    async def withdraw_consent(reception_id: str, body: WithdrawConsentIn):
+        """按编号撤回授权，立即把该轮范围移出质检回放（通话结束后亦可）。"""
+        return await svc.withdraw_recording_consent(
+            reception_id, body.consent_id)
+
+    @app.get("/receptions/{reception_id}/recording/consents")
+    async def list_consents(reception_id: str):
+        return await svc.list_consents(reception_id)
+
+    # ---------------- 质检回放（质检凭证保护） ----------------
+    @app.get("/receptions/{reception_id}/qa/replay")
+    async def qa_replay(
+        reception_id: str, _qa_user: str = Depends(require_qa)
+    ):
+        """按接待编号读取回放：仅含接收当时音路合格且授权仍有效的片段，
+        按模拟器接收顺序返回，可区分来电人与当时的接待顾问。"""
+        return await svc.qa_replay(reception_id)
 
     # ---------------- 各方状态 ----------------
     @app.get("/status")

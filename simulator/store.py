@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS commands(
 CREATE TABLE IF NOT EXISTS events(
     event_id     TEXT NOT NULL UNIQUE,
     seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-    event_type   TEXT NOT NULL,            -- leg.answered / leg.disconnected
+    event_type   TEXT NOT NULL,            -- leg.answered / leg.disconnected /
+                                           -- media.fragment
     leg_id       TEXT NOT NULL,
     data         TEXT NOT NULL,            -- JSON
     status       TEXT NOT NULL,            -- QUEUED / DELIVERED / SKIPPED / FAILED
@@ -47,6 +48,18 @@ CREATE TABLE IF NOT EXISTS events(
     run_after    REAL NOT NULL,
     created_at   REAL NOT NULL,
     delivered_at REAL
+);
+CREATE TABLE IF NOT EXISTS media_fragments(
+    reception_id  TEXT NOT NULL,
+    seq           INTEGER NOT NULL,
+    leg_id        TEXT NOT NULL,           -- 说话腿（接收片段时归属该接待）
+    text          TEXT NOT NULL,           -- 短文本片段（代替音频）
+    received_at   REAL NOT NULL,           -- 模拟器接收时刻：判定音路的唯一时点
+    eligible      INTEGER NOT NULL,        -- 按接收当时真实音路给出的资格结论
+    reason        TEXT NOT NULL,
+    evidence      TEXT NOT NULL,           -- 接收当时的音路快照证据（JSON）
+    event_id      TEXT,                    -- 投递给控制器的 media.fragment 事件号
+    PRIMARY KEY (reception_id, seq)
 );
 CREATE TABLE IF NOT EXISTS kv(
     k TEXT PRIMARY KEY,
@@ -108,7 +121,8 @@ class Store:
 
     # ---------- 通用 ----------
     async def reset(self) -> None:
-        for table in ("bridge_members", "bridges", "legs", "commands", "events", "kv"):
+        for table in ("media_fragments", "bridge_members", "bridges", "legs",
+                      "commands", "events", "kv"):
             await self.conn.execute(f"DELETE FROM {table}")
         await self.conn.commit()
         await self.set_config(DEFAULT_CONFIG)

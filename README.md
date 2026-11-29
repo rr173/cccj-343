@@ -4,8 +4,8 @@
 
 | 组件 | 职责 | 存储 | 默认端口 |
 |------|------|------|----------|
-| 电话模拟器 `simulator/` | 腿（leg）/桥接（bridge）原语、命令台账、事件回报，可注入延迟/丢响应/重复/明确失败 | 独立 SQLite | 8100 |
-| 通话控制后端 `controller/` | 来电受理、暖转接状态机、命令台账、快照对账、顾问占用 | 独立 SQLite | 8000 |
+| 电话模拟器 `simulator/` | 腿（leg）/桥接（bridge）原语、命令台账、事件回报、**媒体片段接收与当时音路判定**，可注入延迟/丢响应/重复/明确失败 | 独立 SQLite | 8100 |
+| 通话控制后端 `controller/` | 来电受理、暖转接状态机、命令台账、快照对账、顾问占用、**录制授权轮次与质检回放** | 独立 SQLite | 8000 |
 
 ## 1. 设计原则
 
@@ -59,7 +59,9 @@ scripts/run_controller.sh    # 终端 B：控制器，:8000
 ```
 
 数据库默认在 `/tmp/warm-transfer/{simulator,controller}.db`，可用环境变量
-`SIMULATOR_DB` / `CONTROLLER_DB` / `SIMULATOR_URL` / 端口变量覆盖。
+`SIMULATOR_DB` / `CONTROLLER_DB` / `SIMULATOR_URL` / 端口变量覆盖。质检回放的
+HTTP Basic 凭证由 `QA_BASIC_USER` / `QA_BASIC_PASSWORD` 配置（默认
+`qa` / `qa-password`，仅用于本地演示）。
 
 ## 4. 控制器 HTTP 接口
 
@@ -74,6 +76,10 @@ scripts/run_controller.sh    # 终端 B：控制器，:8000
 | POST | `/receptions/{id}/transfers/reject` | 接任拒绝（仅 DIALING） |
 | POST | `/receptions/{id}/transfers/cancel` | 原顾问取消（DIALING/CONSULT） |
 | POST | `/receptions/{id}/transfers/complete` | 正式交接（仅 CONSULT） |
+| POST | `/receptions/{id}/recording/consent` | 来电人授权录制（重复提交只返回原授权编号） |
+| POST | `/receptions/{id}/recording/withdraw` | 按授权编号撤回（body `{consent_id}`，结束后仍可撤回） |
+| GET | `/receptions/{id}/recording/consents` | 查看该接待的授权轮次 |
+| GET | `/receptions/{id}/qa/replay` | **质检回放**（HTTP Basic 凭证，见 §5.1） |
 | GET | `/status` | 顾问 + 接待总览 |
 | GET | `/consultants` | 顾问占用状态 |
 | GET | `/receptions/{id}/ledger` | 该接待的命令台账 |
@@ -85,7 +91,89 @@ scripts/run_controller.sh    # 终端 B：控制器，:8000
 COMPLETING/RESTORING/TERMINATING)、`caller_waiting`、`in_consultation`、
 `original_consultant`、`successor_consultant`、桥 ID、`end_reason` 等。
 
-## 5. 模拟器 HTTP 接口与故障注入
+## 5. 媒体片段、录制授权与质检回放
+
+短文本片段代替音频。片段先由**模拟器接收**，在接收的同一时刻按真实腿/桥接
+拓扑给出回放资格并持久化，再以 `media.fragment` 事件回报控制器；控制器只消费
+接收时刻写下的结论，**绝不用片段送达控制器的时间、或回放时的桥状态重新判定**。
+
+### 5.1 模拟器片段接口
+
+`POST /media/fragments`，body：`{reception_id, seq, leg_id, text}`
+
+- `seq` 为该接待内的片段编号（≥1，按接收顺序递增），`(reception_id, seq)` 是
+  幂等键：同号同内容重送返回首条记录（`replayed=true`），不改变第一次的归属、
+  不重复计入；**同号不同内容（或不同说话腿）一律 409 拒绝**。
+- 接收当时满足以下全部条件才 `eligible=true`：
+  1. 说话腿存在且 `ACTIVE`，且恰好在**一座** ESTABLISHED 桥里（同时在多座桥
+     视为音路不明确）；
+  2. 该桥恰好只有两条成员腿，是一对来电腿 + 顾问腿，两腿都 `ACTIVE`；
+  3. 两条腿都不在任何其它桥里。
+- 结论与当时的桥/腿证据（`evidence`、`reason`、`received_at`）一并落库，
+  之后拓扑如何变化都不可变。`GET /media/fragments?reception_id=...` 可查台账。
+- 片段回报走模拟器既有事件队列，`PUT /config` 的
+  `event_faults: {"media.fragment": "drop|duplicate|delay"}` 同样适用；
+  被 drop 的事件可用 `POST /events/replay` 重放。
+
+由此，暖转接前后的合格片段接成**同一份记录**；DIALING 等待、CONSULT 两位顾问
+私聊（咨询桥里没有来电腿）、挂机后的片段均判不合格，不进入回放。
+
+### 5.2 授权轮次
+
+- 来电**默认未授权**。`POST .../recording/consent` 开启一轮授权并返回授权编号；
+  已有在录轮次时重复授权只返回原编号。每接待**至多一轮在录**，要开下一轮须先
+  撤回当前轮。
+- `POST .../recording/withdraw` 按编号撤回，**立即**让该编号下整个录制范围退出
+  质检回放（包括已生成的回放记录）；撤回幂等，接待结束后仍可撤回、不能再授权。
+- 通话中可再次授权，此后合格片段记入新一轮；撤回旧编号不影响新一轮，重送旧
+  授权也不能恢复旧片段。授权与片段按实际生效先后匹配：授权接口确认后新接收
+  的片段一定看得到本次决定（生效区间 `[granted_at, withdrawn_at)`，对照片段的
+  模拟器接收时刻）。
+
+### 5.3 质检回放接口
+
+`GET /receptions/{id}/qa/replay`，本地演示用配置的 HTTP Basic 凭证
+（环境变量 `QA_BASIC_USER` / `QA_BASIC_PASSWORD`，默认 `qa` / `qa-password`）：
+
+- 仅返回**接收当时音路合格、且其授权轮次当前仍未撤回**的片段，按模拟器接收
+  顺序排列；每条带 `speaker.role`（`caller`/`consultant`）与
+  `speaker.consultant_id`，可区分来电人与**当时**的接待顾问（暖转接前后归属
+  都正确，原顾问身份在腿历史表中保留）。
+- 未授权片段、等待/私聊片段、已撤回内容均取不到；查询实时计算，撤回成功后的
+  新请求立即反映撤回结果，服务重启、旧回报重放、同号重试都不会让旧内容重现。
+- 没有任何媒体片段的历史接待返回 `record_available=false`、
+  `reason="no_media_record"`；另有无授权（`not_authorized`）、全部撤回
+  （`all_withdrawn`）、无授权范围内合格片段（`no_authorized_eligible_fragment`）
+  等明确原因，`counts` 给出接收/合格/可见/扣留计数。
+
+### 5.4 可复现用法
+
+```bash
+scripts/run_simulator.sh     # 终端 A：模拟器，:8100
+scripts/run_controller.sh    # 终端 B：控制器，:8000
+
+# 1) 受理并拿到接待号、两条腿
+curl -s -X POST localhost:8000/receptions -H 'content-type: application/json' \
+  -d '{"caller_phone":"13800001111","consultant_id":"c-alice"}'
+# 2) 来电人授权
+curl -s -X POST localhost:8000/receptions/<rid>/recording/consent
+# 3) 片段交给模拟器（短文本 + 片段编号 + 说话腿）
+curl -s -X POST localhost:8100/media/fragments -H 'content-type: application/json' \
+  -d '{"reception_id":"<rid>","seq":1,"leg_id":"leg-<rid>-original","text":"您好"}'
+# 4) 质检员凭凭证读回放
+curl -s -u qa:qa-password localhost:8000/receptions/<rid>/qa/replay
+# 5) 来电人按编号撤回，回放立即清空该轮范围
+curl -s -X POST localhost:8000/receptions/<rid>/recording/withdraw \
+  -H 'content-type: application/json' -d '{"consent_id":"<consent_id>"}'
+```
+
+端到端演示（真实 HTTP 双服务，含一次暖转接中的回放与撤回效果）：
+
+```bash
+.venv/bin/python -I scripts/demo_quality_recording.py
+```
+
+## 6. 模拟器 HTTP 接口与故障注入
 
 所有命令经 `POST /commands`，body 为 `{command_id, type, params}`，命令类型：
 `create_leg` / `answer_leg` / `disconnect_leg` / `bridge_legs` / `unbridge`。
@@ -94,6 +182,7 @@ COMPLETING/RESTORING/TERMINATING)、`caller_waiting`、`in_consultation`、
 - `GET /snapshot`：腿、桥接、PENDING 命令的真实状态。
 - `POST /sim/hangup`：模拟真实电话侧挂机/掉线（会产生 `leg.disconnected` 事件）。
 - `GET /events` / `POST /events/replay`：查看 / 重放事件。
+- `POST /media/fragments` / `GET /media/fragments`：媒体片段接收（当时音路判定）/ 台账查询。
 - `PUT /config`：故障注入配置。
 
 故障模式（按命令类型或事件类型分别配置）：
@@ -117,15 +206,16 @@ curl -X PUT localhost:8100/config -H 'content-type: application/json' -d '{
 }'
 ```
 
-## 6. 运行示例（真实 HTTP 子进程）
+## 7. 运行示例（真实 HTTP 子进程）
 
 ```bash
 .venv/bin/python -I scripts/demo_warm_transfer_success.py
 .venv/bin/python -I scripts/demo_dropped_response_then_hangup.py
 .venv/bin/python -I scripts/demo_restart_reconcile.py
+.venv/bin/python -I scripts/demo_quality_recording.py
 ```
 
-### 6.1 一条成功的暖转接（`demo_warm_transfer_success.py` 摘要）
+### 7.1 一条成功的暖转接（`demo_warm_transfer_success.py` 摘要）
 
 ```
 ① 受理：stage=NONE，桥 [caller, original]，两腿 ACTIVE
@@ -137,7 +227,7 @@ curl -X PUT localhost:8100/config -H 'content-type: application/json' -d '{
 ⑤ Alice 可立即接待新来电（无两份接待冲突）
 ```
 
-### 6.2 丢响应后来电先挂机（`demo_dropped_response_then_hangup.py` 摘要）
+### 7.2 丢响应后来电先挂机（`demo_dropped_response_then_hangup.py` 摘要）
 
 ```
 ① create_leg/answer_leg 注入 drop，auto_resolve_after=2.5s
@@ -150,30 +240,46 @@ curl -X PUT localhost:8100/config -H 'content-type: application/json' -d '{
    - 旧接待台账 5 条命令全部核清（SUCCESS/FAILED），无悬空命令
 ```
 
-## 7. 测试
+### 7.3 暖转接中的质检回放与撤回（`demo_quality_recording.py` 摘要）
+
+```
+① 未授权片段：音路合格也不进质检（reason=not_authorized）
+② 授权后新片段进入回放，重复授权只返回同一编号
+③ 暖转接：私聊/等待片段按当时音路判不合格；转接前后合格片段接成同一份记录，
+   说话者区分来电人与当时接待顾问（Alice → Bob）
+④ 同号重送不重复、同号异内容 409；按编号撤回后整轮范围立即退出回放
+⑤ 再授权开新一轮，旧片段不复活；挂机后只能撤回不能再授权；
+   质检接口无/错凭证均 401；无媒体记录的历史接待明确显示无可用记录
+```
+
+## 8. 测试
 
 ```bash
 .venv/bin/python -m pytest
 ```
 
-20 个集成测试在**单进程内挂载两个 ASGI 应用**，用自定义 transport 按 host 分发，
-覆盖：完整暖转接、单接待占用约束、禁止二次转接、拒绝/取消/腿中断恢复、来电挂机清理、
-原顾问掉线终态、丢响应命令号核清、迟到回报不复活终态、事件重复去重、事件丢弃靠快照
-收敛、明确失败落账、delay 不丢命令、挂机与交接相遇、重启续核等。
+41 个集成测试在**单进程内挂载两个 ASGI 应用**，用自定义 transport 按 host 分发。
+前 20 个覆盖：完整暖转接、单接待占用约束、禁止二次转接、拒绝/取消/腿中断恢复、
+来电挂机清理、原顾问掉线终态、丢响应命令号核清、迟到回报不复活终态、事件重复
+去重、事件丢弃靠快照收敛、明确失败落账、delay 不丢命令、挂机与交接相遇、重启
+续核等；`test_quality_recording.py` 的 21 个覆盖：默认未授权与历史无记录、授权
+幂等、撤回即时生效与跨重启/重放保持、再授权新旧轮隔离、结束后禁授权可撤回、
+片段号幂等与异内容拒绝、当时音路资格（私聊/等待/挂机/多桥歧义）、暖转接同记录
+归属、事件 drop/duplicate 重放、模拟器重启结论不可变、质检凭证等。
 
-## 8. 目录结构
+## 9. 目录结构
 
 ```
 simulator/            电话模拟器（独立 SQLite）
-  store.py            腿/桥接/命令/事件/kv 表
-  service.py          原语、幂等命令台账、事件队列、后台 worker
+  store.py            腿/桥接/命令/事件/媒体片段/kv 表
+  service.py          原语、幂等命令台账、事件队列、片段接收与音路判定、后台 worker
   client.py           控制器侧客户端（区分 success/failed/unknown）
   app.py              FastAPI 路由与故障注入
 controller/           通话控制后端（独立 SQLite）
-  db.py               顾问/接待/命令台账/事件去重表
-  ids.py              确定性命令号派生
-  service.py          暖转接状态机 + 对账收敛循环
-  app.py              FastAPI 路由
+  db.py               顾问/接待/命令台账/事件去重/授权轮次/片段/腿历史表
+  ids.py              确定性命令号与授权编号派生
+  service.py          暖转接状态机 + 对账收敛 + 授权轮次 + 片段入账 + 质检回放
+  app.py              FastAPI 路由（含质检 Basic 凭证）
 tests/                双 ASGI 进程内集成测试
-scripts/              启动脚本与三条端到端运行示例
+scripts/              启动脚本与四条端到端运行示例
 ```

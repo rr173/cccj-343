@@ -16,6 +16,11 @@ def reception_id() -> str:
     return f"rec-{uuid.uuid4().hex[:12]}"
 
 
+def consent_id() -> str:
+    """录制授权编号：全局随机，撤回与重授权都靠它引用具体轮次。"""
+    return f"consent-{uuid.uuid4().hex[:16]}"
+
+
 def command_id(reception_id_: str, label: str, *parts: object) -> str:
     tail = "|".join(
         json.dumps(p, sort_keys=True, ensure_ascii=False) if not isinstance(p, str) else p
